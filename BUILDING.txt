@@ -1,0 +1,23 @@
+BUILDING BROSEIDONS TWITCH DROPPA
+=================================
+
+Source files
+  droppa.py     main program: finding drops, choosing streams, progress bar
+  twitch.py     everything that talks to Twitch (login, GQL, watch signal)
+  watchdog.py   notices Twitch changes, fixes small ones, raises alerts
+  facepunch.py  reads Rust skin streamers from twitch.facepunch.com
+  notify.py     Windows pop-ups
+  ops.json      Twitch request IDs / client details (copied from TwitchDropsMiner)
+
+Build the .exe
+  Double-click build.bat  ->  dist\Broseidons Twitch Droppa.exe
+  Close any running Droppa from dist first, or Windows blocks the overwrite.
+
+Shipping a new version
+  - If you changed ops.json values, bump its "version" so users' copies get replaced.
+  - Friends' zip: the .exe + "READ ME FIRST.txt" only. Never auth.json.
+
+Test without building
+  Start Droppa.bat runs droppa.py directly with Python.
+  python droppa.py --check   compare with TwitchDropsMiner
+  python droppa.py --sync    apply new Twitch values now

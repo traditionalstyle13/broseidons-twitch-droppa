@@ -1,0 +1,13 @@
+# Twitch login - never commit
+auth.json
+watchdog_state.json
+
+# Logs
+*.log
+
+# Python / build output
+__pycache__/
+build/
+dist/
+build-env/
+*.exe
