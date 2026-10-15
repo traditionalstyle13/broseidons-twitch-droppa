@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,9 +28,14 @@ else:
     HERE = Path(__file__).resolve().parent
 BUNDLED_OPS_PATH = Path(getattr(sys, "_MEIPASS", HERE)) / "ops.json"
 OPS_PATH = HERE / "ops.json"
-AUTH_PATH = HERE / "auth.json"
+ACCOUNTS_DIR = HERE / "accounts"   # one login file per Twitch account
+OLD_AUTH_PATH = HERE / "auth.json"  # where the single login lived before multi-account
 
 GQL_URL = "https://gql.twitch.tv/gql"
+# Since Sept 2026 Twitch gives app logins an empty campaign list. This public catalog
+# (also used by TwitchDropsMiner forks) mirrors it. Only fetched, never sent anything.
+CATALOG_URL = "https://twitch-drops-api.sunkwi.com/v2/drops"
+CATALOG_CACHE = 5 * 60
 # The Smart TV page's address carries a query string (?allow_stream=true).
 SPADE_PATTERN = r'"spade_?url": ?"(https://[^"\s]+)"'
 SETTINGS_PATTERN = r'src="(https://[\w.]+/config/settings\.[0-9a-f]{32}\.js)"'
@@ -52,8 +58,16 @@ class AuthError(TwitchError):
     """The saved login stopped working."""
 
 
+class WrongAccount(AuthError):
+    """The login code was approved by a different Twitch account than the one being logged in."""
+
+
 class GQLError(TwitchError):
     """Twitch returned an error for a request. Could be temporary."""
+
+
+class CatalogError(TwitchError):
+    """The public drops catalog couldn't be read."""
 
 
 class TwitchChanged(TwitchError):
@@ -127,18 +141,49 @@ def _read(response):
     return body.decode("utf-8", "replace")
 
 
+_catalog = {"at": 0.0, "campaigns": None}
+_catalog_lock = threading.Lock()
+
+
+def public_catalog():
+    """Every current drop campaign (raw, Twitch's own layout) from the public catalog.
+    Shared by all accounts and cached a few minutes. No Twitch login is sent."""
+    with _catalog_lock:
+        if _catalog["campaigns"] is not None and time.time() - _catalog["at"] < CATALOG_CACHE:
+            return _catalog["campaigns"]
+        status, _, body = http("GET", CATALOG_URL, headers={
+            "User-Agent": "BroseidonsTwitchDroppa", "Accept": "application/json",
+        })
+        if status != 200:
+            raise CatalogError(f"the public drops list answered {status}")
+        try:
+            games = json.loads(body)["data"]
+            campaigns = [c for game in games for c in game.get("rewards") or [] if c.get("game")]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise CatalogError(f"the public drops list changed its layout ({e!r})") from e
+        _catalog.update(at=time.time(), campaigns=campaigns)
+        return campaigns
+
+
+def account_path(login):
+    return ACCOUNTS_DIR / f"{login.lower()}.json"
+
+
 class Twitch:
-    def __init__(self):
+    def __init__(self, auth_path):
         self.ops = load_ops()
         client = self.ops["client"]
         self.client_id = client["client_id"]
         self.client_url = client["client_url"]
         self.user_agent = random.choice(client["user_agents"])
         self.session_id = secrets.token_hex(8)
-        self.auth = json.loads(AUTH_PATH.read_text("utf-8")) if AUTH_PATH.exists() else {}
+        self.auth_path = auth_path
+        self.auth = json.loads(auth_path.read_text("utf-8")) if auth_path.exists() else {}
         self._spade_url = None
         self._spade_fetched_at = 0.0
         self.spade_fallback_used = False
+        self._playlists = {}  # login -> (broadcast ID, playlist address, when fetched)
+        self.catalog_stats = None  # how many campaigns Twitch listed / described, after all_campaigns()
 
     @property
     def user_id(self):
@@ -165,26 +210,30 @@ class Twitch:
         return headers
 
     def _save_auth(self):
-        AUTH_PATH.write_text(json.dumps(self.auth, indent=2), "utf-8")
+        self.auth_path.write_text(json.dumps(self.auth, indent=2), "utf-8")
 
     # ---------- login ----------
 
-    def ensure_login(self, show_code):
-        """show_code(user_code, url) is called when the user needs to approve the login."""
+    def ensure_login(self, show_code, expected_login=None):
+        """show_code(user_code, url) is called when the user needs to approve the login.
+        With expected_login, a code approved by any other account is refused (WrongAccount)."""
         if not self.auth.get("device_id"):
             self.auth["device_id"] = self._fetch_device_id()
         for _ in range(3):
             if self.auth.get("access_token"):
                 info = self._validate()
                 if info is not None and info.get("client_id") == self.client_id:
+                    login = info.get("login", "")
+                    if expected_login and login.lower() != expected_login.lower():
+                        self.auth.pop("access_token")
+                        raise WrongAccount(f"That code was approved by '{login}', not '{expected_login}'.")
                     self.auth["user_id"] = int(info["user_id"])
-                    self.auth["login"] = info.get("login", "")
+                    self.auth["login"] = login
                     self._save_auth()
                     return
                 # Expired, or issued for an older client ID: log in again.
                 self.auth.pop("access_token", None)
             self.auth["access_token"] = self._device_login(show_code)
-            self._save_auth()
         raise AuthError("Couldn't log in to Twitch after several tries.")
 
     def _fetch_device_id(self):
@@ -413,7 +462,65 @@ class Twitch:
         return self._spade_url
 
     def send_watch(self, stream):
-        """Tells Twitch we watched one more minute of this stream. True if accepted."""
+        """Pretends to watch a few seconds of this stream. True if Twitch accepted it.
+
+        Since Oct 2026 drops only count what the video servers see, so (like
+        TwitchDropsMiner) this asks for the newest video pieces without downloading
+        them. Call it about every 20 seconds."""
+        for _ in range(2):
+            playlist = self._playlist_url(stream)
+            if playlist is None:
+                return False  # offline, or Twitch won't hand out the video
+            try:
+                status, _, text = http("GET", playlist, headers={
+                    "User-Agent": self.user_agent, "Connection": "close",
+                }, retries=1)
+            except NetworkError:
+                return False
+            if status < 400 and text.lstrip().startswith("#EXTM3U"):
+                break
+            self._playlists.pop(stream["login"], None)  # address expired: get a fresh one
+        else:
+            return False
+        chunks = [line for line in text.splitlines() if line.startswith("http")]
+        if not chunks:
+            return False
+        for chunk in chunks:
+            try:
+                status, _, _ = http("HEAD", chunk, headers={"User-Agent": self.user_agent}, retries=1)
+            except NetworkError:
+                return False
+            if status != 200:
+                return False
+        return True
+
+    def _playlist_url(self, stream):
+        """The address of the stream's lowest quality video playlist (cached ~10 min)."""
+        cached = self._playlists.get(stream["login"])
+        if cached and cached[0] == stream["broadcast_id"] and time.time() - cached[2] < 600:
+            return cached[1]
+        data = self.gql("PlaybackAccessToken", {
+            "isLive": True, "isVod": False, "login": stream["login"],
+            "platform": "web", "playerType": "site", "vodID": "",
+        })
+        with parsing("PlaybackAccessToken"):
+            token = (data or {}).get("streamPlaybackAccessToken")
+            if not token:
+                return None
+            query = urllib.parse.urlencode({"sig": token["signature"], "token": token["value"]})
+        url = f"https://usher.ttvnw.net/api/channel/hls/{stream['login']}.m3u8?{query}"
+        try:
+            status, _, text = http("GET", url, headers={"User-Agent": self.user_agent}, retries=1)
+        except NetworkError:
+            return None
+        variants = [line for line in text.splitlines() if line.startswith("http")]
+        if status >= 400 or not variants:
+            return None
+        self._playlists[stream["login"]] = (stream["broadcast_id"], variants[-1], time.time())
+        return variants[-1]
+
+    def send_watch_spade(self, stream):
+        """The old way: tell Twitch's tracker we watched one more minute. True if accepted."""
         event = [{
             "event": "minute-watched",
             "properties": {
@@ -458,18 +565,81 @@ class Twitch:
         result = (data or {}).get("claimDropRewards")
         return bool(result) and result.get("status") in ("ELIGIBLE_FOR_ALL", "DROP_INSTANCE_ALREADY_CLAIMED")
 
-    def inventory(self):
-        """(campaigns you've started, {reward ID: when it was awarded})."""
+    def _inventory_raw(self):
+        """({campaign ID: raw campaign you've started}, {reward ID: when it was awarded})."""
         data = self.gql("Inventory", {"fetchRewardCampaigns": False})
         with parsing("Inventory"):
             inventory = data["currentUser"]["inventory"]
             claimed_benefits = {
                 b["id"]: parse_time(b["lastAwardedAt"]) for b in inventory["gameEventDrops"] or []
             }
-            campaigns = [
-                build_campaign(c, claimed_benefits)
-                for c in inventory["dropCampaignsInProgress"] or [] if c.get("game")
-            ]
+            raws = {c["id"]: c for c in inventory["dropCampaignsInProgress"] or []}
+        return raws, claimed_benefits
+
+    def inventory(self):
+        """(campaigns you've started, {reward ID: when it was awarded})."""
+        raws, claimed_benefits = self._inventory_raw()
+        with parsing("Inventory"):
+            campaigns = [build_campaign(c, claimed_benefits) for c in raws.values() if c.get("game")]
+        return campaigns, claimed_benefits
+
+    def all_campaigns(self):
+        """Every active or upcoming drop campaign on Twitch, with your progress.
+
+        Returns (campaigns, {reward ID: when awarded}). Raises TwitchChanged if Twitch
+        hides the list (it did for a while in Sept 2026) - use available_campaigns then."""
+        raws, claimed_benefits = self._inventory_raw()
+        dashboard = self.gql("Campaigns", {"fetchRewardCampaigns": False})
+        with parsing("ViewerDropsDashboard"):
+            listed = {
+                c["id"]: c for c in dashboard["currentUser"]["dropCampaigns"] or []
+                if c["status"] in ("ACTIVE", "UPCOMING")
+            }
+        ids = list(listed)
+        detailed = 0
+        if ids:
+            source = "twitch"
+            details = self.gql_batch("CampaignDetails", [
+                {"channelLogin": str(self.user_id), "dropID": cid} for cid in ids
+            ])
+            with parsing("DropCampaignDetails"):
+                for cid, data in zip(ids, details):
+                    detail = ((data or {}).get("user") or {}).get("dropCampaign") or {}
+                    detailed += bool(detail.get("timeBasedDrops"))
+                    merged = _merge(listed[cid], detail)
+                    raws[cid] = _merge(raws[cid], merged) if cid in raws else merged
+        else:
+            # Twitch hides the list from app logins: use the public catalog, with your
+            # own inventory data winning wherever both know a campaign.
+            source = "catalog"
+            now = utcnow()
+            try:
+                catalog = public_catalog()
+            except (CatalogError, NetworkError) as e:
+                raise TwitchChanged("catalog", f"Twitch hides its drops list and {e}") from e
+            for raw in catalog:
+                with parsing("public drops list"):
+                    if raw.get("status") not in ("ACTIVE", "UPCOMING") or parse_time(raw["endAt"]) <= now:
+                        continue
+                ids.append(raw["id"])
+                detailed += bool(raw.get("timeBasedDrops"))
+                raws[raw["id"]] = _merge(raws[raw["id"]], raw) if raw["id"] in raws else raw
+        # Whether your game account is linked is only known for games you've started.
+        linked = {
+            str(raw["game"]["id"]): (raw.get("self") or {}).get("isAccountConnected")
+            for raw in raws.values() if raw.get("game") and (raw.get("self") or {}).get("isAccountConnected") is not None
+        }
+        with parsing("DropCampaignDetails"):
+            campaigns = []
+            for raw in raws.values():
+                if not raw.get("game"):
+                    continue
+                campaign = build_campaign(raw, claimed_benefits,
+                                          linked_default=linked.get(str(raw["game"]["id"]), True))
+                # Twitch sometimes won't say what a campaign gives until you've watched a bit.
+                campaign["details_missing"] = not raw.get("timeBasedDrops")
+                campaigns.append(campaign)
+        self.catalog_stats = {"listed": len(ids), "detailed": detailed, "source": source}
         return campaigns, claimed_benefits
 
     def available_campaigns(self, channel_ids):
@@ -485,6 +655,17 @@ class Twitch:
                 channel = data["channel"] if data else None
                 offers[cid] = (channel["viewerDropCampaigns"] or []) if channel else []
         return offers
+
+
+def _merge(primary, secondary):
+    """Combines two copies of the same campaign; primary wins, nested dicts are combined."""
+    merged = dict(secondary)
+    for key, value in primary.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge(value, merged[key])
+        elif value is not None or key not in merged:
+            merged[key] = value
+    return merged
 
 
 def game_name(game):
@@ -503,7 +684,7 @@ def build_campaign(raw, claimed_benefits, *, linked_default=True):
         ]
 
     drops = []
-    for d in raw["timeBasedDrops"] or []:
+    for d in raw.get("timeBasedDrops") or []:
         progress = d.get("self") or {}
         benefits = [edge["benefit"] for edge in d.get("benefitEdges") or []]
         starts, ends = parse_time(d["startAt"]), parse_time(d["endAt"])
@@ -527,7 +708,7 @@ def build_campaign(raw, claimed_benefits, *, linked_default=True):
             "preconditions": [p["id"] for p in d.get("preconditionDrops") or []],
         })
 
-    starts = raw.get("startAt") or min((d["startAt"] for d in raw["timeBasedDrops"] or []), default=raw["endAt"])
+    starts = raw.get("startAt") or min((d["startAt"] for d in raw.get("timeBasedDrops") or []), default=raw["endAt"])
     return {
         "id": raw["id"],
         "name": raw["name"],

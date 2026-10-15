@@ -5,22 +5,25 @@
 
 WHAT IS THIS?
 -------------
-Twitch "drops" are free in-game items (like Rust skins) you get for
-watching certain streams. Droppa earns them for you automatically.
+Twitch "drops" are free in-game items (skins, crates, emotes...) you
+get for watching certain streams. Droppa earns them for you
+automatically, for any game on Twitch that has drops.
 
+  - You pick the games in Droppa's window. It shows every game that
+    has drops right now, what you can win, and your progress.
   - It never plays video or sound, so it barely uses your internet,
     CPU, or memory.
   - It finds the right streamers by itself, including the ones that
-    give their own special skins.
+    give their own special drops.
   - It claims each drop the moment it's ready and pops up a message.
-  - It's set up for Rust, and works for other games too (see SETTINGS).
 
 
 WHAT YOU NEED
 -------------
   - A Windows 10 or 11 PC.
   - A Twitch account.
-  - Your game account linked to Twitch (step 3 below).
+  - Your game account linked to Twitch, for each game you want drops
+    for (Droppa tells you when one isn't linked).
   Nothing else - no installing, no extra downloads.
 
 
@@ -35,7 +38,7 @@ STEP 1 - Put Droppa in its own folder
   from inside the zip or from your Downloads mess.
 
 STEP 2 - Start it
-  Double-click "Broseidons Twitch Droppa.exe".
+  Double-click "Broseidons Twitch Droppa.exe". Its window opens.
 
   If a blue box says "Windows protected your PC":
       click "More info", then "Run anyway".
@@ -46,49 +49,81 @@ STEP 2 - Start it
   it if you got this zip directly from a friend you trust.
 
 STEP 3 - Log in to Twitch
-  A Twitch page opens in your browser and Droppa's window shows a code
-  like:   Log in: go to https://www.twitch.tv/activate and enter the code  ABCDWXYZ
-  Log in to Twitch on that page, type the code, and click Activate.
-  Twitch will call it a "Smart TV" login - that's expected.
-  Droppa remembers you, so you only do this once.
+  A Twitch page opens in your browser, and a yellow bar at the top of
+  Droppa's window shows a code like  ABCDWXYZ.
+  Log in to Twitch on that page, type the code (or use "Copy code"),
+  and click Activate. Twitch will call it a "Smart TV" login - that's
+  expected. Droppa remembers you, so you only do this once.
 
-STEP 4 - Link your game account (if you haven't already)
-  Go to:  https://www.twitch.tv/drops/campaigns
-  Find the game (e.g. Rust), click "Connect" and link your account
-  (for Rust that's your Steam account). Without this, Twitch won't
-  give you the items. Droppa also warns you with a pop-up if it
-  notices an unlinked game.
+STEP 4 - Pick your games
+  The "Games with drops" list fills in after a few seconds. Tick the
+  box next to each game you want drops for, or tick "Farm every game
+  that has drops". Changes apply right away - no restart.
 
-That's it. Leave the window open. Minimizing it is fine.
+  Click a game to see its rewards on the right. If a game says
+  "account not linked", double-click its campaign there: that opens
+  the Twitch page where you click "Connect" to link your game account
+  (for Rust that's Steam). Without this, Twitch won't give you the
+  items.
+
+That's it. Leave Droppa open. Minimizing it is fine.
 
 
 =====================================================================
- WHAT YOU'LL SEE
+ THE WINDOW
 =====================================================================
 
-  [12:31:16] 9 campaign(s) to farm: Rust Isles AR (streamer: hJune) ...
-  [12:31:16] Now watching hJune for Rust Isles AR (9/60 min) [streamer drop]
-  [12:52:40] CLAIMED: Rust Isles Backpack (Rust)
+  Now farming       one line per Twitch account: who it's watching,
+                    which reward, a progress bar and when it's done.
+  Games with drops  tick the games you want. Next to each game:
+                      "2 campaigns · ends Oct 20"  drops running now
+                      "starts Oct 24"              coming soon (tick it
+                                                   now, Droppa starts
+                                                   by itself)
+                      "account not linked"         see STEP 4
+                      "all claimed"                nothing left to get
+  Search            narrows the game list.
+  Game not listed?  type a game's exact Twitch category name to add it.
+  Rewards           every campaign and reward for the clicked game,
+                    with your progress.
+  Log               what Droppa has been doing.
 
-  | hJune · Rust Isles AR  [██████░░░░░░░░░░░░░░░░░░░] 14/60 min · 46 min left (done ~13:24)
+  Buttons at the top:
+    My drops on Twitch   your real progress on Twitch's site
+    Pause / Resume       stop watching for a while, without closing
+    Add Twitch account   farm on another account too (see below)
 
-  - The bottom line is your live progress bar. The little | / - \ at
-    the start spins to show Droppa is alive.
-  - "streamer drop" = a skin only that streamer gives out.
-    "general drop"  = items any drops-enabled stream gives out.
-  - Watching a streamer for their skin ALSO counts toward the general
-    drops at the same time.
+  Good to know:
+  - "streamer drop" = an item only certain streamers give out. Droppa
+    watches those first. "general drop" = any drops stream counts.
+  - Watching a streamer for their drop ALSO counts toward that game's
+    general drops at the same time.
   - When a drop finishes you get a Windows pop-up and it moves on to
     the next one by itself.
-  - Sometimes it watches a streamer for 3 minutes "to find out which
-    drop they give" - Twitch only reveals some skins after you've
-    watched a little. Totally normal.
-  - Between drop events it says "No drops to farm right now" and
-    waits quietly. Leave it running and it starts by itself when the
-    next event begins.
+  - Between drop events it says "Nothing to farm right now" and waits
+    quietly. Leave it running - it starts by itself when drops return.
 
-  Want to double-check? Your real progress is always at:
-      https://www.twitch.tv/drops/inventory
+
+=====================================================================
+ MORE THAN ONE TWITCH ACCOUNT
+=====================================================================
+
+One Droppa window can farm several Twitch accounts at the same time.
+They all farm the games you ticked.
+
+  To add an account:
+    1. Click "Add Twitch account" at the top of the window.
+    2. A Twitch page opens and the yellow bar shows a code.
+       IMPORTANT: that page must be logged in as the account you're
+       ADDING. If your browser is logged in as another account, copy
+       the link into a private/incognito window and log in there.
+    3. Link that account's game accounts too (STEP 4 above). Each
+       Twitch account needs its own - drops go to whichever game
+       account is linked to that Twitch account.
+  It starts farming on the new account within a minute.
+
+  To remove an account: close Droppa, delete its file from the
+  "accounts" folder, and start Droppa again.
 
 
 =====================================================================
@@ -102,41 +137,18 @@ That's it. Leave the window open. Minimizing it is fine.
   * ONE FARMER PER ACCOUNT. Don't run Droppa on two PCs with the same
     Twitch account, or alongside other drop farmers (TwitchDropsMiner,
     browser extensions). They confuse Twitch's progress tracking.
+    (Several accounts in ONE Droppa window is fine - see above. Droppa
+    also refuses to open twice on the same PC.)
 
-  * NEVER SHARE auth.json. It's your Twitch login. If you pass Droppa
-    on to someone, send them the original zip, not your folder.
+  * NEVER SHARE THE "accounts" FOLDER. It holds your Twitch logins. If
+    you pass Droppa on to someone, send them the original zip, not
+    your folder.
 
   * Start Droppa with Windows (optional):
       1. Press Windows key + R, type   shell:startup   and press Enter.
       2. Right-click "Broseidons Twitch Droppa.exe" > "Show more
          options" > "Create shortcut".
       3. Move that shortcut into the folder that opened.
-
-
-=====================================================================
- SETTINGS  (optional - open settings.json with Notepad)
-=====================================================================
-
-settings.json appears next to the .exe after the first run.
-Close Droppa before editing it, then start it again.
-
-  "games": ["Rust"]
-      Which games to farm, named exactly like the Twitch category.
-      Several games:   "games": ["Rust", "Marvel Rivals"]
-
-  "extra_streamers": []
-      Some games list special streamers on their drops page (Rust's are
-      found automatically). Put their Twitch names here, e.g.
-          "extra_streamers": ["somestreamer", "anotherone"]
-
-  "check_for_updates_every_hours": 12
-      How often Droppa checks whether Twitch changed something.
-
-  "auto_apply_twitch_fixes": true
-      Lets Droppa fix itself when Twitch makes small changes. Leave on.
-
-Keep the quotes, commas and brackets exactly as they are. If you break
-the file, just delete it - Droppa makes a fresh one on the next start.
 
 
 =====================================================================
@@ -148,10 +160,16 @@ Droppa keeps an eye out for that twice a day:
 
   - Small changes: Droppa fixes itself and shows a pop-up saying
     "Droppa updated itself". Nothing to do.
-  - Bigger changes: a pop-up says "Droppa needs a new version".
-    Ask the friend who sent you Droppa for the newest zip, close Droppa,
-    and replace your old .exe with the new one (keep your other files,
-    so you stay logged in).
+  - Bigger changes need a new version of Droppa. Droppa checks GitHub
+    for new versions a few times a day and installs them by itself: you
+    get a pop-up, it restarts, and carries on where it left off (you
+    stay logged in and keep your picked games). Want it right away? A
+    blue bar with "Update now" shows up when there's a new version.
+    (Don't want automatic updates? Set "auto_update" to false in
+    settings.json - then the blue bar just asks you.)
+  - Sometimes Twitch hides its full list of drops. Droppa then only
+    shows the games you already picked (add others with "Game not
+    listed?") and checks every hour whether the list is back.
 
 Every problem it notices is also written to ALERTS.txt.
 
@@ -162,16 +180,21 @@ Every problem it notices is also written to ALERTS.txt.
 
 "The code expired" / the login page timed out
     Droppa gets a fresh code by itself. Use the newest code shown in
-    its window.
+    the yellow bar.
 
-It says my account isn't linked
+A game says "account not linked"
     Do STEP 4 above, then wait about 10 minutes (or restart Droppa).
 
+My game isn't in the list
+    It has no drops on Twitch right now, or Twitch is hiding its list
+    (see above). Add it with "Game not listed?" using the exact name of
+    its Twitch category - Droppa starts when drops show up.
+
 The progress bar isn't moving
-    Check https://www.twitch.tv/drops/inventory. If progress is moving
-    there, all is well. If not for 20+ minutes, Droppa will show a
-    pop-up about it by itself. Make sure you aren't running another
-    farmer on the same account.
+    Click "My drops on Twitch". If progress is moving there, all is
+    well. If not for 20+ minutes, Droppa will show a pop-up about it by
+    itself. Make sure you aren't running another farmer on the same
+    account.
 
 "Connection problem" messages
     Your internet or Twitch had a hiccup. Droppa retries by itself.
@@ -180,16 +203,20 @@ I got no pop-ups
     Check Windows Settings > System > Notifications is on, and that
     "Do not disturb" / Focus isn't blocking them.
 
-The window closed / "Droppa crashed"
-    Start it again. If it keeps happening, send droppa.log (NOT
-    auth.json) to the friend who gave you Droppa.
+"Droppa is already running"
+    It's open somewhere - check the taskbar. Only one can run at a time.
 
-I want to log in with a different Twitch account
-    Close Droppa, delete auth.json, start Droppa again.
+The window closed / "Droppa crashed"
+    Start it again. If it keeps happening, send droppa.log (NOT the
+    accounts folder) to the friend who gave you Droppa.
+
+It says "That code was approved by 'X', not 'Y'"
+    The Twitch page was logged in as the wrong account. Droppa shows a
+    new code - enter it in a private window logged in as Y.
 
 How do I stop it?
-    Close the window, or press Ctrl+C in it. Progress is saved on
-    Twitch, so nothing is lost.
+    Close the window, or click Pause. Progress is saved on Twitch, so
+    nothing is lost.
 
 How do I remove it?
     Close it and delete the folder. It doesn't install anything.
@@ -200,11 +227,14 @@ How do I remove it?
 =====================================================================
 
   Broseidons Twitch Droppa.exe   the program
-  settings.json                  your settings (see SETTINGS)
-  auth.json                      YOUR TWITCH LOGIN - never share it
+  settings.json                  your picked games (saved by the window)
+  accounts\                      YOUR TWITCH LOGINS - never share it
   droppa.log                     what Droppa has been doing
   ALERTS.txt                     problems it noticed (only if any)
   ops.json, watchdog_state.json  Droppa's own bookkeeping, leave them be
+
+Droppa's home page (new versions):
+  https://github.com/traditionalstyle13/broseidons-twitch-droppa/releases
 
 
 =====================================================================
@@ -213,6 +243,9 @@ How do I remove it?
 
 Automated watching is against Twitch's rules. Accounts rarely get in
 trouble for drop farming, but it's your account and your call.
-Droppa only talks to Twitch, twitch.facepunch.com (to find Rust skin
-streamers) and GitHub (to check for Twitch changes). Your login stays
-on your PC in auth.json.
+Droppa only talks to Twitch, twitch-drops-api.sunkwi.com (a public list
+of current drops - Twitch hides its own list from apps like Droppa),
+twitch.facepunch.com (Rust skin streamers, only as a backup) and GitHub
+(to check for Twitch changes and download new versions of Droppa). Droppa only downloads from those lists and
+never sends them anything about you. Your logins stay on your PC in the
+accounts folder.

@@ -1,48 +1,61 @@
 """Broseidons Twitch Droppa - earns Twitch drops without playing any video.
 
-    Droppa.exe / python droppa.py     farm drops
+    Droppa.exe / python droppa.py     open the Droppa window and farm on every account
+    --console                         no window: run in the console, games from settings.json
+    --add-account                     log in another Twitch account (console)
     --sync                            apply Twitch changes published by TwitchDropsMiner now
     --check                           just check whether Droppa is up to date
+    --diagnose                        show what Twitch's drops list returns (for troubleshooting)
 """
 import json
 import os
 import re
 import shutil
+import socket
 import sys
+import threading
 import time
 import webbrowser
 from datetime import datetime, timedelta
 
 import facepunch
+import updater
 import watchdog as wd
 from notify import notify
 from twitch import (
-    HERE, AuthError, GQLError, NetworkError, Twitch, TwitchChanged,
-    build_campaign, game_name, parsing, utcnow,
+    ACCOUNTS_DIR, HERE, OLD_AUTH_PATH, AuthError, GQLError, NetworkError, Twitch, TwitchChanged,
+    WrongAccount, account_path, build_campaign, game_name, load_ops, parsing, utcnow,
 )
 
 SETTINGS_PATH = HERE / "settings.json"
 LOG_PATH = HERE / "droppa.log"
 DEFAULT_SETTINGS = {
     "_help": (
-        "games: which games to farm (as named on Twitch). "
-        "extra_streamers: Twitch names of streamers with their own drops (e.g. from a game's drops page); "
-        "Rust's are found automatically on twitch.facepunch.com. "
-        "auto_apply_twitch_fixes: let Droppa update itself when Twitch changes request IDs."
+        "Pick games in the Droppa window - this file is saved for you. "
+        "games: which games to farm (as named on Twitch). all_games: farm every game that has drops. "
+        "extra_streamers: Twitch names of streamers with their own drops, only needed when Twitch "
+        "hides its campaign list. auto_apply_twitch_fixes: let Droppa update itself when Twitch "
+        "changes request IDs. auto_update: install new Droppa versions from GitHub by itself."
     ),
-    "games": ["Rust"],
+    "games": [],
+    "all_games": False,
     "extra_streamers": [],
     "check_for_updates_every_hours": 12,
     "auto_apply_twitch_fixes": True,
+    "auto_update": True,
 }
 
-WATCH_INTERVAL = 59              # seconds between "minute watched" signals
+WATCH_INTERVAL = 20              # seconds between "watching" signals
 REFRESH_EVERY = 10 * 60          # re-read campaigns & progress from Twitch
 REPICK_EVERY = 5 * 60            # re-check which channel is best
 IDLE_SLEEP = 10 * 60             # nothing to farm: wait this long
+CATALOG_RETRY = 60 * 60          # Twitch hid its campaign list: try it again this often
 PROBE_MINUTES = 3                # watch an unidentified listed streamer this long to learn their campaign
 PROBE_RETRY = 60 * 60            # don't re-check the same streamer more often than this
 STREAMER_CAMPAIGN_MAX_CHANNELS = 3   # offered by this few listed streamers only = a streamer-specific drop
+ACL_LOOKUP_MAX = 100             # channels checked per streamer-limited campaign
+NEW_ACCOUNT_SCAN = 30            # how often to look for accounts added while running
+SINGLE_INSTANCE_PORT = 47823     # held while Droppa runs, so a second copy can't farm the same accounts
 
 BANNER = r"""
     ____                      _     __               ______         _ __       __
@@ -80,9 +93,7 @@ TRIDENT = r"""
 
 def print_banner():
     """Gold trident rising from blue water, then the title."""
-    color = sys.stdout.isatty()
-    if color and sys.platform == "win32":
-        os.system("")  # switches on colour support in the classic Windows console
+    color = CONSOLE.fancy
     gold, sea, title, reset = (
         ("\033[93m", "\033[94m", "\033[96m", "\033[0m") if color else ("", "", "", "")
     )
@@ -96,13 +107,14 @@ def print_banner():
     _write(title + BANNER + reset + "\n")
 
 
-# ---------- console output: log lines scroll, the progress bar stays on the bottom line ----------
+# ---------- console output: log lines scroll, one progress line per account stays at the bottom ----------
 
-_status_line = ""
 SPINNER = "|/-\\"
 
 
 def _write(text):
+    if sys.stdout is None:  # the windowed .exe has no console
+        return
     try:
         sys.stdout.write(text)
     except UnicodeEncodeError:  # console without Unicode: draw the bar with plain characters
@@ -116,19 +128,86 @@ def _fit(text):
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
-def show_status(text):
-    """Redraws the bottom status line in place."""
-    global _status_line
-    text = _fit(text)
-    _write("\r" + text + " " * max(0, len(_status_line) - len(text)))
-    _status_line = text
+class Console:
+    """Keeps each account's status line pinned under the scrolling log, spinner turning.
+
+    The Droppa window (gui.py) offers the same methods; UI is whichever one is in use."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.lines = {}   # account -> status text or None (insertion order = display order)
+        self.drawn = 0    # status lines currently on screen
+        self.spin = 0
+        self.fancy = bool(sys.stdout) and sys.stdout.isatty()
+        if self.fancy and sys.platform == "win32":
+            os.system("")  # switches on colour / cursor control in the classic Windows console
+
+    def start(self):
+        threading.Thread(target=self._spin, daemon=True, name="console").start()
+
+    def _spin(self):
+        while True:
+            time.sleep(0.5)
+            with self.lock:
+                self.spin += 1
+                _write(self._erase() + self._draw())
+
+    def _erase(self):
+        """Escape codes that wipe the status lines, leaving the cursor where the first one was."""
+        if not self.drawn:
+            return ""
+        up = "\033[1A" * (self.drawn - 1)
+        self.drawn = 0
+        return "\r" + up + "\033[J"
+
+    def _draw(self):
+        if not self.fancy:
+            return ""
+        many = len(self.lines) > 1
+        texts = [f"{name} · {text}" if many else text for name, text in self.lines.items() if text]
+        self.drawn = len(texts)
+        spinner = SPINNER[self.spin % len(SPINNER)]
+        return "\n".join(_fit(f"{spinner} {text}") for text in texts)
+
+    def add(self, account):
+        with self.lock:
+            self.lines.setdefault(account, None)
+
+    def status(self, account, text):
+        with self.lock:
+            if self.lines.get(account) != text:
+                self.lines[account] = text
+                _write(self._erase() + self._draw())
+
+    def print(self, line):
+        with self.lock:
+            _write(self._erase() + line + "\n" + self._draw())
+
+    def progress(self, account, channel, game, rewards, minutes, required, eta):
+        self.status(account, f"{channel} · {rewards}  [{progress_bar(minutes, required)}] "
+                             f"{minutes}/{required} min · {eta}")
+
+    def login_code(self, account, code, url):
+        pass  # the code is already in the log
+
+    def login_done(self):
+        pass
+
+    def update_status(self, release, text, can_install):
+        pass  # the log says it
 
 
-def clear_status():
-    global _status_line
-    if _status_line:
-        _write("\r" + " " * len(_status_line) + "\r")
-        _status_line = ""
+CONSOLE = Console()
+UI = CONSOLE
+_log_lock = threading.Lock()
+
+
+def eta_text(minutes, required):
+    left = required - minutes
+    if left <= 0:
+        return "done - claiming..."
+    done_at = (datetime.now() + timedelta(minutes=left)).strftime("%H:%M")
+    return f"{left} min left (done ~{done_at})"
 
 
 def progress_bar(current, required, width=25):
@@ -139,29 +218,90 @@ def progress_bar(current, required, width=25):
 def log(message, console=True):
     line = f"[{datetime.now():%H:%M:%S}] {message}"
     if console:
-        status = _status_line
-        clear_status()
-        _write(line + "\n")
-        if status:
-            show_status(status)
-    try:
-        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2_000_000:
-            LOG_PATH.unlink()
-        with LOG_PATH.open("a", encoding="utf-8") as f:
-            f.write(f"{datetime.now():%Y-%m-%d} {line}\n")
-    except OSError:
-        pass
+        UI.print(line)
+    with _log_lock:
+        try:
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2_000_000:
+                LOG_PATH.unlink()
+            with LOG_PATH.open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d} {line}\n")
+        except OSError:
+            pass
 
 
-def load_settings():
-    if not SETTINGS_PATH.exists():
-        SETTINGS_PATH.write_text(json.dumps(DEFAULT_SETTINGS, indent=2), "utf-8")
-    return {**DEFAULT_SETTINGS, **json.loads(SETTINGS_PATH.read_text("utf-8"))}
+# ---------- settings: shared by every account, changed from the window ----------
+
+class Settings:
+    def __init__(self):
+        self.lock = threading.RLock()
+        if not SETTINGS_PATH.exists():
+            SETTINGS_PATH.write_text(json.dumps(DEFAULT_SETTINGS, indent=2), "utf-8")
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text("utf-8"))
+        except ValueError:
+            log("settings.json was broken - starting from the default settings.")
+            saved = {}
+        self.data = {**DEFAULT_SETTINGS, **saved}
+
+    def __getitem__(self, key):
+        with self.lock:
+            return self.data[key]
+
+    def get(self, key, default=None):
+        with self.lock:
+            return self.data.get(key, default)
+
+    def update(self, **changes):
+        with self.lock:
+            self.data.update(changes)
+            try:
+                SETTINGS_PATH.write_text(json.dumps(self.data, indent=2), "utf-8")
+            except OSError as e:
+                log(f"Couldn't save settings.json ({e}).")
+
+    def wanted(self, game):
+        with self.lock:
+            return self.data["all_games"] or game.lower() in {g.lower() for g in self.data["games"]}
+
+    def describe(self):
+        with self.lock:
+            if self.data["all_games"]:
+                return "every game with drops"
+            return ", ".join(self.data["games"]) or "nothing yet - pick some games"
 
 
 def slugify(name):
     slug = re.sub(r"'", "", name.lower())
     return re.sub(r"-{2,}", "-", re.sub(r"\W+", "-", slug).strip("-"))
+
+
+# ---------- what every account knows about campaigns, for the window ----------
+
+class Board:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.campaigns = {}   # account -> its campaigns (every game, or only picked ones if not complete)
+        self.complete = {}    # account -> True if Twitch gave the full campaign list
+        self.version = 0      # goes up on every change, so the window knows to redraw
+
+    def publish(self, account, campaigns, complete):
+        with self.lock:
+            self.campaigns[account] = campaigns
+            self.complete[account] = complete
+            self.version += 1
+
+    def touch(self):
+        """A campaign's progress changed in place."""
+        with self.lock:
+            self.version += 1
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.campaigns), all(self.complete.values()) if self.complete else True
+
+
+BOARD = Board()
+PAUSED = threading.Event()
 
 
 # ---------- campaign rules ----------
@@ -178,9 +318,10 @@ def drop_earnable(campaign, drop, now):
 def campaign_earnable(campaign, now):
     return (
         campaign["linked"]
-        and campaign["status"] != "EXPIRED"
+        and campaign["status"] not in ("EXPIRED", "UPCOMING")
         and campaign["starts"] <= now < campaign["ends"]
-        and any(drop_earnable(campaign, d, now) for d in campaign["drops"])
+        # Rewards not described yet: watching a drops stream reveals them.
+        and (campaign.get("details_missing") or any(drop_earnable(campaign, d, now) for d in campaign["drops"]))
     )
 
 
@@ -198,15 +339,28 @@ def next_drop(campaign, now):
 
 # ---------- the farmer ----------
 
+_login_lock = threading.Lock()  # one login code on screen at a time
+RUNNING = []                    # every account's Droppa
+
+
+def wake_all():
+    """Games were picked or Droppa was paused/resumed: every account re-checks now."""
+    for droppa in list(RUNNING):
+        droppa.next_refresh = droppa.next_pick = 0
+        droppa.wake.set()
+
+
 class Droppa:
-    def __init__(self, settings):
+    """Farms drops for one Twitch account."""
+
+    def __init__(self, settings, auth_path, watchdog):
         self.settings = settings
-        self.games = {g.lower() for g in settings["games"]}
-        self.twitch = Twitch()
-        self.watchdog = wd.Watchdog(
-            log, settings["check_for_updates_every_hours"], settings["auto_apply_twitch_fixes"]
-        )
-        self.campaigns = []
+        self.auth_path = auth_path
+        self.account = auth_path.stem
+        self.twitch = Twitch(auth_path)
+        self.watchdog = wd.AccountWatch(watchdog, self.account)
+        self.ops_generation = watchdog.generation
+        self.campaigns = []         # campaigns of the games you picked
         self.live_listed = {}       # login -> stream, for live streamers from Facepunch / extra_streamers
         self.probed = {}            # login -> when we last watched them to identify their campaign
         self.stream = None          # what we're watching
@@ -214,37 +368,143 @@ class Droppa:
         self.kind = None            # "skin" (streamer-specific), "probe", or "general"
         self.next_refresh = 0.0
         self.next_pick = 0.0
+        self.catalog_retry_at = 0.0  # when to try Twitch's full campaign list again, if it's hidden
         self.link_warned = set()
         self.idle_logged = False
-        self.status_text = None     # the progress bar line
-        self.spin = 0
+        self.last_summary = None
+        self.last_catalog = None
+        self.wake = threading.Event()
+        UI.add(self.account)
+
+    @property
+    def label(self):
+        return f"[{self.account}] " if len(RUNNING) > 1 else ""
+
+    def log(self, message, console=True):
+        log(self.label + message, console)
+
+    def notify(self, title, body):
+        notify(title, self.label + body)
+
+    def set_status(self, text):
+        UI.status(self.account, text)
+
+    def set_progress(self, game, rewards, minutes, required):
+        UI.progress(self.account, self.stream["name"], game, rewards, minutes, required,
+                    eta_text(minutes, required))
 
     def wanted(self, game):
-        return game.lower() in self.games
+        return self.settings.wanted(game)
+
+    def nap(self, seconds):
+        """Sleeps, but wakes early when games are picked or Droppa is paused."""
+        woke = self.wake.wait(seconds)
+        self.wake.clear()
+        return woke
+
+    def stop_watching(self):
+        self.stream = self.campaign_id = self.kind = None
+        self.set_status(None)
+        self.watchdog.stopped_watching()
 
     # ----- login -----
 
     def login(self):
+        """Logs in, retrying until it works. Only asks for a code if the saved login stopped working."""
         def show_code(code, url):
-            log(f"Log in: go to {url} and enter the code  {code}")
-            notify("Log in to Twitch", f"Enter code {code} at twitch.tv/activate")
+            log(f"Log in as {self.account}: go to {url} and enter the code  {code}"
+                "   (that page must be logged in as this account - a private window helps)")
+            notify("Log in to Twitch", f"Log in as {self.account} and enter code {code} at twitch.tv/activate")
+            UI.login_code(self.account, code, url)
             webbrowser.open(url)
 
-        self.twitch.ensure_login(show_code)
-        log(f"Logged in as {self.twitch.login}.")
+        while True:
+            try:
+                with _login_lock:
+                    try:
+                        self.twitch.ensure_login(show_code, expected_login=self.account)
+                    finally:
+                        UI.login_done()
+                break
+            except WrongAccount as e:
+                self.log(f"{e} Try again, logged in to Twitch as {self.account}.")
+            except AuthError as e:
+                self.log(f"Couldn't log in ({e}). Retrying in a minute.")
+                time.sleep(60)
+            except NetworkError as e:
+                self.log(f"Can't reach Twitch to log in ({e}). Retrying in a minute.")
+                time.sleep(60)
+            except TwitchChanged as e:
+                if not self.watchdog.broken(e.key, str(e), self.ops_generation):
+                    time.sleep(IDLE_SLEEP)
+                self.ops_generation = self.watchdog.generation
+                self.twitch = Twitch(self.auth_path)
+        self.log(f"Logged in as {self.twitch.login}.")
 
     def reload_twitch(self):
         """After Droppa updated its Twitch values: reconnect with them."""
-        self.twitch = Twitch()
+        self.ops_generation = self.watchdog.generation
+        self.twitch = Twitch(self.auth_path)
         self.login()
         self.next_refresh = self.next_pick = 0
 
     # ----- campaigns -----
 
+    def refresh(self):
+        campaigns = None
+        if time.time() >= self.catalog_retry_at:
+            try:
+                campaigns, _ = self.twitch.all_campaigns()
+                if self.catalog_retry_at:
+                    self.log("Twitch shows its full drops list again.")
+                self.catalog_retry_at = 0.0
+            except (TwitchChanged, GQLError) as e:
+                if not self.catalog_retry_at:
+                    self.log(f"Twitch is hiding its full drops list ({e}). Finding drops through the "
+                             "games you picked instead - other games won't show until it's back.")
+                self.catalog_retry_at = time.time() + CATALOG_RETRY
+        if campaigns is not None:
+            stats = self.twitch.catalog_stats
+            games = len({c["game"] for c in campaigns})
+            if stats["source"] == "catalog":
+                text = (f"Found {stats['listed']} drop campaign(s) for {games} game(s) in the public drops "
+                        "list (Twitch hides its own list from apps)")
+            else:
+                text = f"Twitch lists {stats['listed']} drop campaign(s) for {games} game(s)"
+            if stats["detailed"] < stats["listed"]:
+                text += (f"; it only described the rewards of {stats['detailed']} - the rest show up "
+                         "once Droppa watches them")
+            if text != self.last_catalog:
+                self.last_catalog = text
+                self.log(text + ".")
+            self.live_listed = {}
+            BOARD.publish(self.account, campaigns, complete=True)
+            self.campaigns = [c for c in campaigns if self.wanted(c["game"])]
+        else:
+            self.campaigns = self.discover()
+            BOARD.publish(self.account, self.campaigns, complete=False)
+
+        now = utcnow()
+        for c in self.campaigns:
+            if not c["linked"] and c["id"] not in self.link_warned and c["starts"] <= now < c["ends"]:
+                self.link_warned.add(c["id"])
+                self.log(f"Your account isn't linked for '{c['name']}': {c['link_url']}")
+                self.notify("Link your game account", f"'{c['name']}' needs your account linked: {c['link_url']}")
+        farmable = [c for c in self.campaigns if campaign_earnable(c, now)]
+        summary = "; ".join(
+            f"{c['name']} ({'streamer: ' + ', '.join(ch['name'] for ch in c['acl'][:5]) if c['acl'] else 'general'})"
+            for c in farmable
+        )
+        if farmable and summary != self.last_summary:
+            self.idle_logged = False
+            self.log(f"{len(farmable)} campaign(s) to farm: {summary}")
+        self.last_summary = summary
+        self.claim_ready()
+
     def listed_streamers(self):
         """Streamers named on drop pages: Facepunch's for Rust, plus your extra_streamers."""
         logins = [s.lower() for s in self.settings.get("extra_streamers", [])]
-        if "rust" in self.games:
+        if self.wanted("Rust"):
             try:
                 logins += facepunch.skin_streamers()
                 self.watchdog.resolved("facepunch")
@@ -255,7 +515,8 @@ class Droppa:
                 )
         return list(dict.fromkeys(logins))
 
-    def refresh(self):
+    def discover(self):
+        """Without Twitch's full list: ask live channels of the picked games what they offer."""
         started, claimed = self.twitch.inventory()
         campaigns = {c["id"]: c for c in started if self.wanted(c["game"])}
         linked = {c["game_id"]: c["linked"] for c in campaigns.values()}
@@ -293,23 +554,7 @@ class Droppa:
             if (not c["acl"] and 0 < len(seen) <= STREAMER_CAMPAIGN_MAX_CHANNELS
                     and all(s["channel_id"] in listed_ids for s in seen)):
                 c["acl"] = [{"login": s["login"], "name": s["name"]} for s in seen]
-        self.campaigns = list(campaigns.values())
-
-        now = utcnow()
-        for c in self.campaigns:
-            if not c["linked"] and c["id"] not in self.link_warned and c["ends"] > now:
-                self.link_warned.add(c["id"])
-                log(f"Your account isn't linked for '{c['name']}': {c['link_url']}")
-                notify("Link your game account", f"'{c['name']}' needs your account linked: {c['link_url']}")
-        farmable = [c for c in self.campaigns if campaign_earnable(c, now)]
-        if farmable:
-            self.idle_logged = False
-            summary = []
-            for c in farmable:
-                who = ", ".join(ch["name"] for ch in c["acl"])
-                summary.append(f"{c['name']} ({'streamer: ' + who if who else 'general'})")
-            log(f"{len(farmable)} campaign(s) to farm: " + "; ".join(summary))
-        self.claim_ready()
+        return list(campaigns.values())
 
     def claim_ready(self):
         now = utcnow()
@@ -322,10 +567,11 @@ class Droppa:
                 instance = d["instance_id"] or f"{self.twitch.user_id}#{c['id']}#{d['id']}"
                 if self.twitch.claim(instance):
                     d["claimed"] = True
-                    log(f"CLAIMED: {d['rewards']} ({c['game']})")
-                    notify("Drop claimed!", f"{d['rewards']} ({c['game']})")
+                    BOARD.touch()
+                    self.log(f"CLAIMED: {d['rewards']} ({c['game']})")
+                    self.notify("Drop claimed!", f"{d['rewards']} ({c['game']})")
                 else:
-                    log(f"{d['rewards']} is done but Twitch isn't ready to hand it out yet; retrying soon.")
+                    self.log(f"{d['rewards']} is done but Twitch isn't ready to hand it out yet; retrying soon.")
                     self.next_refresh = min(self.next_refresh, time.time() + 120)
 
     # ----- choosing a channel -----
@@ -339,9 +585,11 @@ class Droppa:
         )
         streamer_campaigns = [c for c in earnable if c["acl"]]
         if streamer_campaigns:
-            streams = self.twitch.get_streams(ch["login"] for c in streamer_campaigns for ch in c["acl"])
+            streams = self.twitch.get_streams(
+                ch["login"] for c in streamer_campaigns for ch in c["acl"][:ACL_LOOKUP_MAX]
+            )
             for c in streamer_campaigns:
-                for ch in c["acl"]:
+                for ch in c["acl"][:ACL_LOOKUP_MAX]:
                     s = streams.get(ch["login"])
                     if s and s["game_id"] == c["game_id"]:
                         return s, c, "skin"
@@ -385,10 +633,8 @@ class Droppa:
             return  # current general stream is fine
         if best is None:
             if self.stream:
-                log("Nothing left to farm on any live channel right now.")
-            self.stream = self.campaign_id = self.kind = self.status_text = None
-            clear_status()
-            self.watchdog.stopped_watching()
+                self.log("Nothing left to farm on any live channel right now.")
+            self.stop_watching()
             return
 
         stream, campaign, kind = best
@@ -403,36 +649,17 @@ class Droppa:
             self.probed[stream["login"]] = time.time()
             self.next_refresh = time.time() + PROBE_MINUTES * 60
             self.next_pick = self.next_refresh + 30
-            log(f"Now watching {stream['name']} for {PROBE_MINUTES} min to find out which drop they give.")
-            self.status_text = f"{stream['name']} · finding out which drop they give..."
+            self.log(f"Now watching {stream['name']} for {PROBE_MINUTES} min to find out which drop they give.")
+            self.set_status(f"{stream['name']} · finding out which drop they give...")
             return
         drop = next_drop(campaign, utcnow())
         what = f"{drop['rewards']} ({drop['current']}/{drop['required']} min)" if drop else campaign["name"]
         label = "streamer drop" if kind == "skin" else "general drop"
-        log(f"Now watching {stream['name']} for {what} [{label}]")
+        self.log(f"Now watching {stream['name']} for {what} [{campaign['game']} · {label}]")
         if drop:
-            self.status_text = self.progress_text(drop["rewards"], drop["current"], drop["required"])
+            self.set_progress(campaign["game"], drop["rewards"], drop["current"], drop["required"])
         else:
-            self.status_text = f"{stream['name']} · starting..."
-
-    def progress_text(self, rewards, minutes, required):
-        left = required - minutes
-        if left > 0:
-            done_at = (datetime.now() + timedelta(minutes=left)).strftime("%H:%M")
-            eta = f"{left} min left (done ~{done_at})"
-        else:
-            eta = "done - claiming..."
-        return (f"{self.stream['name']} · {rewards}  [{progress_bar(minutes, required)}] "
-                f"{minutes}/{required} min · {eta}")
-
-    def wait(self, seconds):
-        """Sleeps while keeping the progress bar's spinner turning."""
-        end = time.time() + seconds
-        while (remaining := end - time.time()) > 0:
-            if self.status_text:
-                show_status(f"{SPINNER[self.spin % len(SPINNER)]} {self.status_text}")
-                self.spin += 1
-            time.sleep(min(0.5, remaining))
+            self.set_status(f"{stream['name']} · starting...")
 
     # ----- progress -----
 
@@ -440,29 +667,54 @@ class Droppa:
         try:
             current = self.twitch.current_drop(self.stream["channel_id"])
         except GQLError as e:
-            log(f"Couldn't read progress ({e}).")
+            self.log(f"Couldn't read progress ({e}).")
             return
         self.watchdog.progress(current)
         if current is None:
             if self.kind != "probe":
-                self.status_text = f"{self.stream['name']} · waiting for Twitch to report progress..."
+                self.set_status(f"{self.stream['name']} · waiting for Twitch to report progress...")
             return
         drop_id, minutes = current
         for c in self.campaigns:
             for d in c["drops"]:
                 if d["id"] == drop_id:
-                    d["current"] = max(d["current"], minutes)
-                    log(f"  {self.stream['name']}: {d['rewards']} {minutes}/{d['required']} min", console=False)
-                    self.status_text = self.progress_text(d["rewards"], minutes, d["required"])
+                    if minutes > d["current"]:
+                        d["current"] = minutes
+                        BOARD.touch()
+                    self.log(f"  {self.stream['name']}: {d['rewards']} {minutes}/{d['required']} min", console=False)
+                    self.set_progress(c["game"], d["rewards"], minutes, d["required"])
                     if minutes >= d["required"]:
                         self.next_refresh = time.time()  # fetch the claim ID and claim it
                     return
 
+    def watch_a_minute(self):
+        """Sends the 'watching' signal every 20 seconds for a minute, then checks progress."""
+        accepted = False
+        for _ in range(3):
+            sent_at = time.time()
+            accepted = self.twitch.send_watch(self.stream) or accepted
+            if self.nap(max(0, WATCH_INTERVAL - (time.time() - sent_at))):
+                return  # woken: games changed or paused
+        if not accepted:
+            # The video servers wouldn't talk to us; the old signal still helps while live.
+            accepted = self.twitch.send_watch_spade(self.stream)
+            self.next_pick = min(self.next_pick, time.time() + 60)  # maybe they went offline
+        self.watchdog.watch_result(accepted)
+        self.check_progress()
+
     # ----- main loop -----
 
     def cycle(self):
-        if self.watchdog.maybe_check_upstream():
-            self.reload_twitch()
+        self.watchdog.maybe_check_upstream()
+        if self.ops_generation != self.watchdog.generation:
+            self.reload_twitch()  # new Twitch values were applied (by this or another account)
+        if PAUSED.is_set():
+            if self.stream:
+                self.log("Paused.")
+                self.stop_watching()
+            self.set_status("Paused")
+            self.nap(IDLE_SLEEP)
+            return
         now = time.time()
         if now >= self.next_refresh:
             self.next_refresh = now + REFRESH_EVERY
@@ -473,52 +725,54 @@ class Droppa:
         if self.stream is None:
             # Normal between drop events - wait quietly.
             if not self.idle_logged:
-                log(f"No drops to farm right now. Checking every {IDLE_SLEEP // 60} minutes.")
+                self.log(f"No drops to farm right now for {self.settings.describe()}. "
+                         f"Checking every {IDLE_SLEEP // 60} minutes.")
                 self.idle_logged = True
-            time.sleep(IDLE_SLEEP)
+            self.set_status("Nothing to farm right now - waiting for drops")
+            self.nap(IDLE_SLEEP)
             self.next_refresh = 0
             return
-
-        sent_at = time.time()
-        self.watchdog.watch_result(self.twitch.send_watch(self.stream))
-        self.wait(20)  # give Twitch a moment to count it
-        self.check_progress()
-        self.wait(max(0, WATCH_INTERVAL - (time.time() - sent_at)))
+        self.watch_a_minute()
 
     def run(self):
-        while True:
-            try:
-                self.login()
-                break
-            except NetworkError as e:
-                log(f"Can't reach Twitch to log in ({e}). Retrying in a minute.")
-                time.sleep(60)
-            except TwitchChanged as e:
-                if not self.watchdog.broken(e.key, str(e)):
-                    time.sleep(IDLE_SLEEP)
-                self.twitch = Twitch()
+        self.login()
         while True:
             try:
                 self.cycle()
                 self.watchdog.resolved("network")
             except TwitchChanged as e:
                 self.stream = None
-                if self.watchdog.broken(e.key, str(e)):
+                if self.watchdog.broken(e.key, str(e), self.ops_generation):
                     self.reload_twitch()
                 else:
-                    time.sleep(IDLE_SLEEP)
+                    self.nap(IDLE_SLEEP)
             except AuthError:
-                log("Twitch login expired - logging in again.")
+                self.log("Twitch login expired - logging in again.")
+                self.stream = None
                 self.twitch.auth.pop("access_token", None)
                 self.login()
             except GQLError as e:
                 self.watchdog.strike("gql-error", f"Twitch keeps returning an error: {e}")
-                log(f"Twitch error: {e}. Retrying in a minute.")
+                self.log(f"Twitch error: {e}. Retrying in a minute.")
                 time.sleep(60)
             except NetworkError as e:
-                log(f"Connection problem: {e}. Retrying in a minute.")
+                self.log(f"Connection problem: {e}. Retrying in a minute.")
                 self.watchdog.strike("network", f"Can't reach Twitch: {e}", limit=15)
                 time.sleep(60)
+
+    def run_safely(self):
+        """run(), but a crash only pauses this account instead of stopping every account."""
+        while True:
+            try:
+                self.run()
+            except Exception as e:
+                self.log(f"Crashed: {e!r}. Restarting this account in 5 minutes.")
+                self.notify("Droppa hit a problem", f"It crashed ({e}) and will retry in 5 minutes.")
+                self.stop_watching()
+                time.sleep(5 * 60)
+                self.ops_generation = self.watchdog.generation
+                self.twitch = Twitch(self.auth_path)
+                self.next_refresh = self.next_pick = 0
 
 
 # ---------- commands ----------
@@ -547,27 +801,272 @@ def check():
         print(f"  - {text}  [{'fixable with --sync' if kind == 'values' else 'needs a new version'}]")
 
 
+def diagnose():
+    """Shows what Twitch's campaign list returns for the first account (no login details)."""
+    from twitch import GQL_URL, http
+    files = account_files()
+    if not files:
+        print("No account logged in yet - start Droppa once first.")
+        return
+    tw = Twitch(files[0])
+    tw.ensure_login(lambda code, url: print(f"Log in: enter {code} at {url}"))
+    print(f"Account: {tw.login}")
+
+    def raw(key, variables):
+        status, _, body = http("POST", GQL_URL, headers=tw._headers(gql=True),
+                               json_body=tw._operation(key, variables))
+        data = json.loads(body) if body.strip().startswith(("{", "[")) else {"http": status, "body": body[:200]}
+        return data[0] if isinstance(data, list) else data
+
+    dash = raw("Campaigns", {"fetchRewardCampaigns": False})
+    print("Dashboard errors:", dash.get("errors"))
+    camps = ((dash.get("data") or {}).get("currentUser") or {}).get("dropCampaigns") or []
+    print(f"Dashboard campaigns: {len(camps)}")
+    for c in sorted(camps, key=lambda c: (c.get("game") or {}).get("displayName") or ""):
+        game = (c.get("game") or {}).get("displayName") or (c.get("game") or {}).get("name")
+        linked = (c.get("self") or {}).get("isAccountConnected")
+        print(f"  {c.get('status'):9} linked={linked!s:5} {game} - {c.get('name')}")
+    for c in [c for c in camps if c.get("status") == "ACTIVE"][:3]:
+        det = raw("CampaignDetails", {"channelLogin": str(tw.user_id), "dropID": c["id"]})
+        campaign = ((det.get("data") or {}).get("user") or {}).get("dropCampaign")
+        drops = len((campaign or {}).get("timeBasedDrops") or [])
+        print(f"Details for '{c.get('name')}': campaign={'yes' if campaign else 'no'} drops={drops} "
+              f"errors={det.get('errors')}")
+
+
+def move_old_login():
+    """Droppa used to keep a single login in auth.json; it now lives in the accounts folder."""
+    if not OLD_AUTH_PATH.exists():
+        return
+    ACCOUNTS_DIR.mkdir(exist_ok=True)
+    auth = json.loads(OLD_AUTH_PATH.read_text("utf-8"))
+    target = account_path(auth.get("login") or "main")
+    if not target.exists():
+        OLD_AUTH_PATH.replace(target)
+
+
+def add_account():
+    """Logs in a Twitch account and saves it as accounts/<login>.json."""
+    ACCOUNTS_DIR.mkdir(exist_ok=True)
+    temp = ACCOUNTS_DIR / "new-account.tmp"
+
+    def show_code(code, url):
+        log(f"Log in: go to {url} and enter the code  {code}")
+        notify("Log in to Twitch", f"Enter code {code} at twitch.tv/activate")
+        UI.login_code(None, code, url)
+        webbrowser.open(url)
+
+    with _login_lock:
+        temp.unlink(missing_ok=True)
+        log("Adding a Twitch account. The page that opens must be logged in as the account you want "
+            "to add - if your browser is logged in as another one, open the link in a private window.")
+        twitch = Twitch(temp)
+        try:
+            twitch.ensure_login(show_code)
+        finally:
+            UI.login_done()
+    target = account_path(twitch.login)
+    existed = target.exists()
+    temp.replace(target)
+    if existed:
+        log(f"{twitch.login} was already added - its login has been refreshed.")
+    else:
+        log(f"Added {twitch.login}. Link its game accounts at https://www.twitch.tv/drops/campaigns")
+
+
+def add_account_safely():
+    """add_account() for the window's button: problems are logged instead of crashing."""
+    try:
+        add_account()
+    except Exception as e:
+        log(f"Couldn't add the account ({e}). Try again.")
+
+
+def account_files():
+    return sorted(ACCOUNTS_DIR.glob("*.json")) if ACCOUNTS_DIR.exists() else []
+
+
+def farm(settings):
+    """Runs one Droppa per account, and picks up accounts added while it runs."""
+    while not account_files():
+        add_account_safely()
+    watchdog = wd.Watchdog(log, settings["check_for_updates_every_hours"], settings["auto_apply_twitch_fixes"])
+    started = set()
+    while True:
+        new = [path for path in account_files() if path not in started]
+        if new:
+            started.update(new)
+            droppas = [Droppa(settings, path, watchdog) for path in new]
+            RUNNING.extend(droppas)
+            log(f"Farming on {len(RUNNING)} account(s): {', '.join(d.account for d in RUNNING)}")
+            for droppa in droppas:
+                threading.Thread(target=droppa.run_safely, daemon=True, name=droppa.account).start()
+        time.sleep(NEW_ACCOUNT_SCAN)
+
+
+_instance_socket = None
+
+
+def already_running():
+    """Holds a local port while Droppa runs. True if another Droppa holds it.
+    Right after an update the old copy may still be closing, so wait for it a bit."""
+    global _instance_socket
+    for _ in range(40 if "--after-update" in sys.argv else 1):
+        _instance_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            _instance_socket.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+            return False
+        except OSError:
+            _instance_socket.close()
+            time.sleep(0.5)
+    return True
+
+
+def release_instance():
+    if _instance_socket:
+        _instance_socket.close()
+
+
+# ---------- updates from GitHub ----------
+
+_update_lock = threading.Lock()
+
+
+def install_update(release):
+    """Downloads, checks and installs a release, then restarts Droppa. Logs problems."""
+    if not _update_lock.acquire(blocking=False):
+        return  # already updating
+    try:
+        log(f"Downloading Droppa v{release['version']}...")
+        UI.update_status(release, "Downloading...", False)
+        updater.download(release, lambda percent: UI.update_status(release, f"Downloading... {percent}%", False))
+        log(f"Installing Droppa v{release['version']} and restarting.")
+        notify("Droppa is updating", f"Installing version {release['version']} - it restarts by itself.")
+        UI.update_status(release, "Restarting...", False)
+        updater.install_and_restart(before_restart=release_instance)
+    except updater.UpdateError as e:
+        log(f"Couldn't update to v{release['version']}: {e}. Trying again later.")
+        UI.update_status(release, "Update failed - try again", True)
+    finally:
+        _update_lock.release()
+
+
+def update_loop(settings):
+    """Checks GitHub for a newer Droppa now and then; installs it if auto_update is on."""
+    time.sleep(10)  # let Droppa start up first
+    announced = None
+    while True:
+        try:
+            release = updater.check()
+        except updater.UpdateError as e:
+            log(f"Couldn't check for a new Droppa version ({e}).", console=False)
+            release = None
+        if release:
+            if updater.FROZEN and settings.get("auto_update", True):
+                install_update(release)
+            elif release["version"] != announced:
+                announced = release["version"]
+                where = "" if updater.FROZEN else f" Get it at {release['page']}"
+                log(f"Droppa v{release['version']} is out (you have v{updater.VERSION}).{where}")
+                UI.update_status(release, f"Droppa v{release['version']} is out", updater.FROZEN)
+        time.sleep(max(1, settings["check_for_updates_every_hours"]) * 3600)
+
+
+def run_console(settings):
+    if sys.platform == "win32":
+        os.system("title Broseidons Twitch Droppa")
+    print_banner()
+    CONSOLE.start()
+    log(f"Droppa v{updater.VERSION}. Farming drops for: {settings.describe()}   (change this in settings.json)")
+    threading.Thread(target=update_loop, args=(settings,), daemon=True, name="updates").start()
+    log('To farm on more accounts at once, run "python droppa.py --add-account".')
+    try:
+        farm(settings)
+    except KeyboardInterrupt:
+        log("Stopped.")
+
+
+def run_window(settings):
+    global UI
+    import gui
+
+    def set_paused(paused):
+        if paused:
+            PAUSED.set()
+        else:
+            PAUSED.clear()
+            log("Resumed.")
+        wake_all()
+
+    app = gui.App(
+        settings=settings,
+        board=BOARD,
+        on_games_changed=wake_all,
+        on_pause=set_paused,
+        on_add_account=lambda: threading.Thread(target=add_account_safely, daemon=True).start(),
+        on_update=lambda release: threading.Thread(target=install_update, args=(release,), daemon=True).start(),
+        version=updater.VERSION,
+    )
+    UI = app
+    if "--after-update" in sys.argv:
+        log(f"Updated to Droppa v{updater.VERSION}.")
+    log(f"Droppa v{updater.VERSION}. Farming drops for: {settings.describe()}")
+    threading.Thread(target=farm, args=(settings,), daemon=True, name="farm").start()
+    threading.Thread(target=update_loop, args=(settings,), daemon=True, name="updates").start()
+    app.run()
+
+
 def main():
     if "--sync" in sys.argv:
         return sync()
     if "--check" in sys.argv:
         return check()
-    if sys.platform == "win32":
-        os.system("title Broseidons Twitch Droppa")
-    print_banner()
-    settings = load_settings()
-    log(f"Farming drops for: {', '.join(settings['games'])}   (change this in settings.json)")
-    try:
-        Droppa(settings).run()
-    except KeyboardInterrupt:
-        log("Stopped.")
+    if "--diagnose" in sys.argv:
+        return diagnose()
+    load_ops()  # refresh ops.json once, before the accounts start reading it
+    move_old_login()
+    if "--add-account" in sys.argv:
+        add_account()
+        print("If Droppa is already running, it starts farming on this account within a minute.")
+        return
+    updater.clean_up()
+    settings = Settings()
+    console = "--console" in sys.argv
+    if already_running():
+        message = "Droppa is already running. Look for its window (or its icon in the taskbar)."
+        if console:
+            print(message)
+        else:
+            show_error(message)
+        return
+    if console:
+        run_console(settings)
+    else:
+        run_window(settings)
+
+
+def show_error(message):
+    """A message box when there's a window, otherwise the console."""
+    if "--console" not in sys.argv:
+        try:
+            from tkinter import Tk, messagebox
+            root = Tk()
+            root.withdraw()
+            messagebox.showerror("Broseidons Twitch Droppa", message)
+            root.destroy()
+            return
+        except Exception:
+            pass
+    print(message)
+    if sys.stdin:
+        input("Press Enter to close...")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:  # keep the window open so a double-clicked .exe shows what happened
-        log(f"Droppa crashed: {e!r}")
+    except Exception as e:  # keep something on screen so a double-clicked .exe shows what happened
+        log(f"Droppa crashed: {e!r}", console=False)
         notify("Droppa stopped", f"It crashed: {e}")
-        input("Press Enter to close...")
+        show_error(f"Droppa crashed: {e!r}\n\nDetails are in droppa.log.")
         raise

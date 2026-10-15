@@ -2,22 +2,37 @@ BUILDING BROSEIDONS TWITCH DROPPA
 =================================
 
 Source files
-  droppa.py     main program: finding drops, choosing streams, progress bar
-  twitch.py     everything that talks to Twitch (login, GQL, watch signal)
+  droppa.py     main program: finding drops, choosing streams, settings, accounts
+  gui.py        the window: game picker, per-account progress, login codes, log
+  updater.py    checks GitHub releases, downloads + verifies the new .exe, swaps it in
+                (VERSION lives here)
+  twitch.py     everything that talks to Twitch (login, GQL, campaign list, watch signal)
   watchdog.py   notices Twitch changes, fixes small ones, raises alerts
-  facepunch.py  reads Rust skin streamers from twitch.facepunch.com
+  facepunch.py  reads Rust skin streamers from twitch.facepunch.com (only used when
+                Twitch hides its full campaign list)
   notify.py     Windows pop-ups
+  trident.ico   window and .exe icon (Broseidon's trident)
   ops.json      Twitch request IDs / client details (copied from TwitchDropsMiner)
 
 Build the .exe
-  Double-click build.bat  ->  dist\Broseidons Twitch Droppa.exe
+  Double-click build.bat  ->  dist\Broseidons Twitch Droppa.exe  (a window app, no console)
   Close any running Droppa from dist first, or Windows blocks the overwrite.
 
-Shipping a new version
-  - If you changed ops.json values, bump its "version" so users' copies get replaced.
-  - Friends' zip: the .exe + "READ ME FIRST.txt" only. Never auth.json.
+Shipping a new version (everyone's copy updates itself)
+  1. Bump VERSION in updater.py (e.g. 2.0.0 -> 2.0.1).
+     If you changed ops.json values, bump its "version" too so users' copies get replaced.
+  2. Commit and push the source to GitHub.
+  3. Double-click publish.bat. It builds, makes the friends' zip and creates the GitHub
+     release (needs the GitHub CLI "gh", logged in). Copies of Droppa pick it up within
+     check_for_updates_every_hours (12 by default), or right away with "Update now".
+  - The release must contain an .exe; GitHub's SHA-256 of it is checked before installing.
+  - Friends' zip (release\Broseidons-Twitch-Droppa.zip): the .exe + "READ ME FIRST.txt" only.
+    Never the accounts folder (or an old auth.json).
+  - Copies older than 2.0.0 can't update themselves: send those friends the zip once.
 
 Test without building
-  Start Droppa.bat runs droppa.py directly with Python.
-  python droppa.py --check   compare with TwitchDropsMiner
-  python droppa.py --sync    apply new Twitch values now
+  Start Droppa.bat runs droppa.py directly with Python (opens the window).
+  python droppa.py --console       the old console view, games from settings.json
+  python droppa.py --add-account   log in another account from the console
+  python droppa.py --check         compare with TwitchDropsMiner
+  python droppa.py --sync          apply new Twitch values now

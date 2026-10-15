@@ -1,7 +1,8 @@
 {
   "_comment": "Everything Twitch-specific that tends to change. Droppa refreshes these from TwitchDropsMiner (github.com/DevilXD/TwitchDropsMiner). Bump 'version' when shipping a new .exe so users' copies get replaced.",
-  "version": 1,
+  "version": 2,
   "_client_note": "Since Sept 2026 Twitch refuses logins from the Android app ID, so Droppa poses as the Smart TV app (SMARTBOX).",
+  "_watch_note": "Since Oct 2026 drops only count when the video servers are asked for the stream (TwitchDropsMiner 'playlist HEAD requests'); the old spade 'minute-watched' signal is kept as a fallback.",
   "client": {
     "type": "SMARTBOX",
     "client_url": "https://android.tv.twitch.tv",
@@ -11,12 +12,42 @@
     ]
   },
   "gql": {
-    "GetStreamInfo": {"name": "VideoPlayerStreamInfoOverlayChannel", "sha256": "198492e0857f6aedead9665c81c5a06d67b25b58034649687124083ff288597d"},
-    "ClaimDrop": {"name": "DropsPage_ClaimDropRewards", "sha256": "a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930"},
-    "Inventory": {"name": "Inventory", "sha256": "8337eb8541b314040b0edde0c09c5c7a2783ba1960aa9edfbf3bac16d0fec404"},
-    "CurrentDrop": {"name": "DropCurrentSessionContext", "sha256": "4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b"},
-    "AvailableDrops": {"name": "DropsHighlightService_AvailableDrops", "sha256": "782dad0f032942260171d2d80a654f88bdd0c5a9dddc392e9bc92218a0f42d20"},
-    "GameDirectory": {"name": "DirectoryPage_Game", "sha256": "86bcceb4e8b1a51256ff8eed8bd8aae4acacf80d737efe904f84f3aeadf8cafd"}
+    "GetStreamInfo": {
+      "name": "VideoPlayerStreamInfoOverlayChannel",
+      "sha256": "198492e0857f6aedead9665c81c5a06d67b25b58034649687124083ff288597d"
+    },
+    "ClaimDrop": {
+      "name": "DropsPage_ClaimDropRewards",
+      "sha256": "a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930"
+    },
+    "Inventory": {
+      "name": "Inventory",
+      "sha256": "8337eb8541b314040b0edde0c09c5c7a2783ba1960aa9edfbf3bac16d0fec404"
+    },
+    "CurrentDrop": {
+      "name": "DropCurrentSessionContext",
+      "sha256": "4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b"
+    },
+    "AvailableDrops": {
+      "name": "DropsHighlightService_AvailableDrops",
+      "sha256": "782dad0f032942260171d2d80a654f88bdd0c5a9dddc392e9bc92218a0f42d20"
+    },
+    "GameDirectory": {
+      "name": "DirectoryPage_Game",
+      "sha256": "86bcceb4e8b1a51256ff8eed8bd8aae4acacf80d737efe904f84f3aeadf8cafd"
+    },
+    "Campaigns": {
+      "name": "ViewerDropsDashboard",
+      "sha256": "c16bb890cc8ce7647a96ee69cd313d423a378a3dedadf630a1017cde18975feb"
+    },
+    "CampaignDetails": {
+      "name": "DropCampaignDetails",
+      "sha256": "039277bf98f3130929262cc7c6efd9c141ca3749cb6dca442fc8ead9a53f77c1"
+    },
+    "PlaybackAccessToken": {
+      "name": "PlaybackAccessToken",
+      "sha256": "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
+    }
   },
-  "watch_code_fingerprint": "5f88d341a5fb601e"
+  "watch_code_fingerprint": "cedc2ee5d435b4c1"
 }

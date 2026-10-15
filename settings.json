@@ -1,8 +1,7 @@
 {
-  "_help": "games: which games to farm (as named on Twitch). extra_streamers: Twitch names of streamers with their own drops (e.g. from a game's drops page); Rust's are found automatically on twitch.facepunch.com. auto_apply_twitch_fixes: let Droppa update itself when Twitch changes request IDs.",
-  "games": [
-    "Rust"
-  ],
+  "_help": "Pick games in the Droppa window - this file is saved for you. games: which games to farm (as named on Twitch). all_games: farm every game that has drops. extra_streamers: Twitch names of streamers with their own drops, only needed when Twitch hides its campaign list. auto_apply_twitch_fixes: let Droppa update itself when Twitch changes request IDs.",
+  "games": [],
+  "all_games": false,
   "extra_streamers": [],
   "check_for_updates_every_hours": 12,
   "auto_apply_twitch_fixes": true

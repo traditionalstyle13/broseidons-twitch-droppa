@@ -1,5 +1,6 @@
 # Twitch login - never commit
 auth.json
+accounts/
 watchdog_state.json
 
 # Logs
@@ -11,3 +12,4 @@ build/
 dist/
 build-env/
 *.exe
+release/
