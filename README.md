@@ -104,6 +104,18 @@ It starts farming on the new account within a minute. To remove an account, clos
 
 ---
 
+## Kick drops
+
+The **Kick** tab farms Kick drops the same way: tick games, watch progress, rewards are claimed for you.
+
+1. Click **＋ Connect Kick account** on the Kick tab.
+2. Kick has no code login like Twitch, so Droppa uses your browser's Kick login: log in at kick.com, press **F12** → **Application** (Chrome/Edge) or **Storage** (Firefox) → **Cookies** → `https://kick.com`, copy the value of `session_token` and paste it into Droppa.
+3. Connect your game accounts on each campaign's page (double-click a campaign on the Kick tab).
+
+That token works like a password: it's kept only in `accounts\kick`. Logging out on kick.com stops it working; then connect again with a fresh one. Kick games you pick are saved as `kick_games` / `kick_all_games` in `settings.json`. **Pause** pauses both Twitch and Kick.
+
+---
+
 ## Tips
 
 - **Don't let your PC sleep.** Settings → System → Power → set *"Put my device to sleep"* to **Never** (turning the screen off is fine).
@@ -151,7 +163,7 @@ The window saves everything for you. `settings.json` (next to the `.exe`) also h
 - **Finding drops:** Since Sept 2026 Twitch hides its full list of drops from apps. Droppa reads the public list at [twitch-drops-api.sunkwi.com](https://twitch-drops-api.sunkwi.com/v2/drops) (also used by TwitchDropsMiner forks), and uses Twitch's own list whenever Twitch provides it. Your own progress and claims always come straight from Twitch. If neither list is available, Droppa asks live streams of your ticked games what they offer.
 - **Watching:** Since Oct 2026 Twitch only counts watch time the video servers see. Droppa asks for the newest few seconds of the lowest-quality stream every 20 seconds, without downloading the video itself. This is the same method [TwitchDropsMiner](https://github.com/DevilXD/TwitchDropsMiner) uses.
 - **Staying working:** Droppa compares itself with TwitchDropsMiner twice a day. When Twitch changes small things (request IDs, app versions), Droppa fixes itself. Bigger changes ship as a new release, which installs itself.
-- **Who it talks to:** Twitch, `twitch-drops-api.sunkwi.com` and `twitch.facepunch.com` (download only, they never receive anything about you), and GitHub (update checks and new versions).
+- **Who it talks to:** Twitch, Kick (only when a Kick account is connected), `twitch-drops-api.sunkwi.com` and `twitch.facepunch.com` (download only, they never receive anything about you), and GitHub (update checks and new versions).
 
 > ⚠️ Automated watching is against Twitch's rules. Accounts rarely get in trouble for drop farming, but it's your account and your call.
 
@@ -166,6 +178,7 @@ The window saves everything for you. `settings.json` (next to the `.exe`) also h
 | `twitch.py` | Everything that talks to Twitch: login, GQL, drops list, watch signal, claiming |
 | `updater.py` | GitHub release check, verified download, in-place swap and restart. **`VERSION` lives here.** |
 | `watchdog.py` | Notices Twitch changes, applies TwitchDropsMiner's new values, raises alerts |
+| `kick.py` | Everything that talks to Kick: drops list, progress, claiming, the viewer socket |
 | `facepunch.py` | Rust skin streamers from twitch.facepunch.com (backup only) |
 | `notify.py` | Windows pop-ups |
 | `ops.json` | Twitch request IDs and client details |
@@ -177,6 +190,7 @@ The window saves everything for you. `settings.json` (next to the `.exe`) also h
 python droppa.py              the window
 python droppa.py --console    the console view
 python droppa.py --diagnose   show what Twitch's drops list returns
+python droppa.py --kick-diagnose  show what Kick returns for your Kick account
 python droppa.py --check      compare with TwitchDropsMiner
 python droppa.py --sync       apply TwitchDropsMiner's new values now
 ```

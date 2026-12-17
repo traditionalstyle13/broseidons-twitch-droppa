@@ -18,6 +18,9 @@ from twitch import HERE, utcnow
 TITLE = "Broseidons Twitch Droppa"
 INVENTORY_URL = "https://www.twitch.tv/drops/inventory"
 CAMPAIGNS_URL = "https://www.twitch.tv/drops/campaigns"
+KICK_INVENTORY_URL = "https://kick.com/drops/inventory"
+KICK_DROPS_URL = "https://kick.com/drops"
+KICK_PREFIX = "kick/"   # Kick accounts arrive as "kick/<name>" (see droppa.KickDroppa)
 ICON_PATH = Path(getattr(sys, "_MEIPASS", HERE)) / "trident.ico"
 CHECKED, UNCHECKED = "☑", "☐"
 MAX_LOG_LINES = 1000
@@ -37,6 +40,8 @@ PURPLE = "#9147ff"
 PURPLE_DARK = "#772ce8"
 GREEN = "#3ddc84"
 RED = "#ff6b6b"
+KICK = "#53fc18"       # Kick green
+KICK_DARK = "#3cc30c"
 
 FONT = "Segoe UI"
 MONO = "Consolas"
@@ -146,19 +151,20 @@ class Header(tk.Canvas):
 class AccountCard(tk.Frame):
     """One account: who it's watching, which reward, and a progress bar."""
 
-    def __init__(self, parent, account):
+    def __init__(self, parent, account, accent=GOLD):
         super().__init__(parent, background=SHOAL, padx=12, pady=8,
                          highlightthickness=1, highlightbackground=REEF)
         self.columnconfigure(1, weight=1)
-        tk.Label(self, text="🔱", background=SHOAL, foreground=GOLD, font=(FONT, 14)).grid(
+        tk.Label(self, text="🔱", background=SHOAL, foreground=accent, font=(FONT, 14)).grid(
             row=0, column=0, rowspan=2, padx=(0, 10))
-        self.title = tk.Label(self, text=account, background=SHOAL, foreground=GOLD,
+        self.title = tk.Label(self, text=account, background=SHOAL, foreground=accent,
                               font=(FONT, 11, "bold"), anchor="w")
         self.title.grid(row=0, column=1, sticky="w")
         self.detail = tk.Label(self, text="Logging in...", background=SHOAL, foreground=MIST,
                                font=(FONT, 10), anchor="w")
         self.detail.grid(row=1, column=1, sticky="we")
-        self.bar = ttk.Progressbar(self, style="Gold.Horizontal.TProgressbar", maximum=100, length=260)
+        bar_style = "Kick.Horizontal.TProgressbar" if accent == KICK else "Gold.Horizontal.TProgressbar"
+        self.bar = ttk.Progressbar(self, style=bar_style, maximum=100, length=260)
         self.bar.grid(row=0, column=2, sticky="e", padx=(12, 0))
         self.eta = tk.Label(self, text="", background=SHOAL, foreground=FOAM, font=(FONT, 9), anchor="e")
         self.eta.grid(row=1, column=2, sticky="e", padx=(12, 0))
@@ -179,28 +185,364 @@ class AccountCard(tk.Frame):
         self.eta.configure(text=f"{minutes}/{required} min  ·  {eta}")
 
 
+class DropsTab:
+    """One platform's page (Twitch or Kick): account cards, the games list and the rewards.
+
+    prefix picks the settings: "" uses games/all_games, "kick_" uses kick_games/kick_all_games."""
+
+    def __init__(self, app, parent, *, board, prefix, accent, campaigns_url, platform):
+        self.app = app
+        self.settings = app.settings
+        self.board = board
+        self.prefix = prefix
+        self.accent = accent
+        self.campaigns_url = campaigns_url
+        self.platform = platform
+        self.board_version = -1
+        self.accounts = {}         # account -> its AccountCard
+        self.games = {}            # lower name -> game info for the list
+        self.campaign_rows = {}    # rewards tree row -> campaign (for "double-click to link")
+
+        self.frame = ttk.Frame(parent, style="Abyss.TFrame")
+        self.bar = ttk.Frame(self.frame, style="Abyss.TFrame", padding=(16, 10, 16, 0))
+        self.bar.pack(fill="x")
+        ttk.Label(self.bar, text="NOW FARMING", style="Section.TLabel").pack(side="left", anchor="s")
+
+        self.accounts_frame = ttk.Frame(self.frame, style="Abyss.TFrame", padding=(16, 6, 16, 4))
+        self.accounts_frame.pack(fill="x")
+        self.no_accounts = ttk.Label(self.accounts_frame, style="Section.TLabel", foreground=MIST,
+                                     text="Logging in..." if not prefix else
+                                     "No Kick account connected yet - click 'Connect Kick account'.")
+        self.no_accounts.pack(anchor="w")
+
+        panes = ttk.PanedWindow(self.frame, orient="horizontal")
+        panes.pack(fill="both", expand=True, padx=16, pady=(8, 0))
+
+        # ----- left: games -----
+        left = app._panel(panes, "🎮  Games with drops",
+                          f"Tick the games you want {platform} drops for. Changes apply right away.")
+        panes.add(left, weight=2)
+        self.all_games = tk.BooleanVar(value=bool(self.settings[prefix + "all_games"]))
+        ttk.Checkbutton(left, text="Farm every game that has drops", variable=self.all_games,
+                        command=self._toggle_all).pack(anchor="w", pady=(0, 6))
+        self.search = tk.StringVar()
+        search = ttk.Entry(left, textvariable=self.search)
+        search.pack(fill="x", pady=(0, 2))
+        app._placeholder(search, self.search, "🔍  Search games")
+
+        self.games_tree = app._tree(left, columns=("pick", "game", "info"), show="headings",
+                                    selectmode="browse")
+        self.games_tree.heading("pick", text="")
+        self.games_tree.heading("game", text="GAME", anchor="w")
+        self.games_tree.heading("info", text="DROPS", anchor="w")
+        self.games_tree.column("pick", width=36, stretch=False, anchor="center")
+        self.games_tree.column("game", width=200)
+        self.games_tree.column("info", width=180)
+        self.games_tree.tag_configure("picked", foreground=accent)
+        self.games_tree.tag_configure("off", foreground=MIST)
+        self.games_tree.tag_configure("warn", foreground=RED)
+        self.games_tree.bind("<Button-1>", self._games_click)
+        self.games_tree.bind("<space>", lambda e: self._toggle_game(self.games_tree.focus()))
+        self.games_tree.bind("<<TreeviewSelect>>", lambda e: self._draw_rewards())
+        self.search.trace_add("write", lambda *_: self._draw_games())
+
+        self.catalog_note = ttk.Label(left, style="Hint.TLabel", wraplength=380, justify="left")
+        self.catalog_note.pack(anchor="w")
+        add_row = ttk.Frame(left, style="Deep.TFrame")
+        add_row.pack(fill="x", pady=(4, 0))
+        self.new_game = tk.StringVar()
+        entry = ttk.Entry(add_row, textvariable=self.new_game)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<Return>", lambda e: self._add_game())
+        app._placeholder(entry, self.new_game, f"Game not listed? Type its {platform} name")
+        ttk.Button(add_row, text="Add", style="Gold.TButton" if not prefix else "Kick.TButton",
+                   command=self._add_game).pack(side="left", padx=(6, 0))
+
+        # ----- right: rewards of the selected game -----
+        right = app._panel(panes, "🏆  Rewards", "Click a game to see its rewards.")
+        panes.add(right, weight=3)
+        self.rewards_title = right.winfo_children()[0]
+        self.rewards_hint = right.hint
+        self.rewards_tree = app._tree(right, columns=("progress", "ends"), show="tree headings")
+        self.rewards_tree.heading("#0", text="CAMPAIGN / REWARD", anchor="w")
+        self.rewards_tree.heading("progress", text="PROGRESS", anchor="w")
+        self.rewards_tree.heading("ends", text="ENDS", anchor="w")
+        self.rewards_tree.column("#0", width=320)
+        self.rewards_tree.column("progress", width=200)
+        self.rewards_tree.column("ends", width=120, stretch=False)
+        self.rewards_tree.tag_configure("campaign", foreground=accent, font=(FONT, 10, "bold"))
+        self.rewards_tree.tag_configure("warn", foreground=RED, font=(FONT, 10, "bold"))
+        self.rewards_tree.tag_configure("done", foreground=GREEN)
+        self.rewards_tree.tag_configure("off", foreground=MIST)
+        self.rewards_tree.bind("<Double-1>", self._open_campaign)
+
+    # ---------- accounts ----------
+
+    def card(self, account):
+        if account not in self.accounts:
+            self.no_accounts.pack_forget()
+            name = account[len(KICK_PREFIX):] if account.startswith(KICK_PREFIX) else account
+            card = AccountCard(self.accounts_frame, name, accent=self.accent)
+            card.pack(fill="x", pady=3)
+            self.accounts[account] = card
+        return self.accounts[account]
+
+    # ---------- settings ----------
+
+    def _games_setting(self):
+        return self.settings[self.prefix + "games"]
+
+    def _save_games(self, games):
+        self.settings.update(**{self.prefix + "games": sorted(games, key=str.lower)})
+        self.app.on_games_changed()
+
+    def _picked(self):
+        return {g.lower() for g in self._games_setting()}
+
+    def _toggle_all(self):
+        self.settings.update(**{self.prefix + "all_games": self.all_games.get()})
+        self.app.on_games_changed()
+        self._draw_games()
+
+    def _toggle_game(self, key):
+        if not key or key not in self.games or self.all_games.get():
+            return
+        name = self.games[key]["name"]
+        games = [g for g in self._games_setting() if g.lower() != key]
+        if key not in self._picked():
+            games.append(name)
+        self._save_games(games)
+        self._collect_games()
+        self._draw_games()
+
+    def _games_click(self, event):
+        row = self.games_tree.identify_row(event.y)
+        if row and self.games_tree.identify_column(event.x) == "#1":
+            self._toggle_game(row)
+
+    def _add_game(self):
+        name = self.new_game.get().strip()
+        if not name or name.startswith("Game not listed?"):
+            return
+        if name.lower() not in self._picked():
+            self._save_games([*self._games_setting(), name])
+            self.app.print(f"Added {name} ({self.platform}). Use the exact name of its {self.platform} category.")
+        self.new_game.set("")
+        self._collect_games()
+        self._draw_games()
+
+    def _open_campaign(self, event):
+        campaign = self.campaign_rows.get(self.rewards_tree.identify_row(event.y))
+        if campaign:
+            webbrowser.open(campaign["link_url"] or self.campaigns_url)
+
+    # ---------- drawing ----------
+
+    def refresh_if_changed(self):
+        if self.board.version != self.board_version:
+            self.board_version = self.board.version
+            self._collect_games()
+            self._draw_games()
+            self._draw_rewards()
+
+    def _collect_games(self):
+        """Groups every account's campaigns by game."""
+        by_account, complete = self.board.snapshot()
+        games = {}
+        for account, campaigns in by_account.items():
+            for c in campaigns:
+                game = games.setdefault(c["game"].lower(), {"name": c["game"], "campaigns": {}})
+                game["campaigns"].setdefault(c["id"], {})[account] = c
+        for name in self._games_setting():
+            games.setdefault(name.lower(), {"name": name, "campaigns": {}})
+        self.games = games
+        if not by_account:
+            note = (f"Loading the games with drops from {self.platform}..." if not self.prefix or self.accounts
+                    else "Connect a Kick account to see Kick's drops.")
+        elif complete:
+            note = ""
+        else:
+            note = ("Twitch is hiding its full drops list right now, so only games you picked are "
+                    "shown. Add others by name below - Droppa checks again every hour.")
+        self.catalog_note.configure(text=note)
+
+    def _game_info(self, game):
+        """(text, tag) describing a game's drops."""
+        now = utcnow()
+        copies = [c for per_account in game["campaigns"].values() for c in per_account.values()
+                  if c["ends"] > now]
+        if not copies:
+            return "no drops right now", "off"
+        active = [c for c in copies if c["starts"] <= now < c["ends"]]
+        if not active:
+            return f"⏳ starts {day(min(c['starts'] for c in copies))}", "off"
+        if any(not c["linked"] for c in active):
+            return "⚠ account not linked", "warn"
+        drops = [d for c in active for d in c["drops"]]
+        if drops and all(d["claimed"] for d in drops):
+            return "✓ all claimed", "off"
+        count = len({c["id"] for c in active})
+        return f"{count} campaign{'s' if count > 1 else ''} · ends {day(min(c['ends'] for c in active))}", None
+
+    def _draw_games(self):
+        tree = self.games_tree
+        selected = tree.selection()
+        top = tree.yview()[0]
+        tree.delete(*tree.get_children())
+        everything = self.all_games.get()
+        picked = self._picked()
+        search = self.search.get().strip().lower()
+        if search.startswith("🔍"):
+            search = ""
+        now = utcnow()
+        shown = 0
+        for key in sorted(self.games):
+            game = self.games[key]
+            if search and search not in key:
+                continue
+            on = everything or key in picked
+            # Kick keeps finished campaigns in its list; hide games with only those, unless picked.
+            current = any(c["ends"] > now for per in game["campaigns"].values() for c in per.values())
+            if game["campaigns"] and not current and not on:
+                continue
+            info, info_tag = self._game_info(game)
+            tags = ["odd"] if shown % 2 else []
+            tags.append("picked" if on else info_tag or "")
+            tree.insert("", "end", iid=key, tags=tags,
+                        values=(CHECKED if on else UNCHECKED, game["name"], info))
+            shown += 1
+        if not self.games:
+            tree.insert("", "end", iid="__loading", values=("", "Loading..." if not self.prefix or self.accounts
+                                                            else "No Kick account yet", ""), tags=("off",))
+        keep = [iid for iid in selected if tree.exists(iid)]
+        if keep:
+            tree.selection_set(keep)
+        tree.yview_moveto(top)
+
+    def _draw_rewards(self):
+        tree = self.rewards_tree
+        tree.delete(*tree.get_children())
+        self.campaign_rows = {}
+        selected = self.games_tree.selection()
+        game = self.games.get(selected[0]) if selected else None
+        if not game:
+            self.rewards_title.configure(text="🏆  Rewards")
+            self.rewards_hint.configure(text="Click a game to see its rewards.")
+            return
+        self.rewards_title.configure(text=f"🏆  {game['name']}")
+        now = utcnow()
+        campaigns = [per for per in game["campaigns"].values()
+                     if max(c["ends"] for c in per.values()) > now]
+        if not campaigns:
+            self.rewards_hint.configure(text="No drops for this game right now. Droppa starts by itself "
+                                             "when they show up.")
+            return
+        self.rewards_hint.configure(text="Double-click a campaign to open its page "
+                                         "(that's also where you link your game account).")
+        many = len(self.accounts) > 1
+        campaigns.sort(key=lambda per: min(c["ends"] for c in per.values()))
+        for per_account in campaigns:
+            first = next(iter(per_account.values()))
+            unlinked = [a for a, c in per_account.items() if not c["linked"]]
+            if first["starts"] > now:
+                state, tags = f"⏳ starts {when(first['starts'])}", ("off",)
+            elif unlinked:
+                state = "⚠ link your account" + (f" ({', '.join(unlinked)})" if many else "")
+                tags = ("warn",)
+            elif first["acl"]:
+                names = ", ".join(ch["name"] for ch in first["acl"][:3])
+                more = f" +{len(first['acl']) - 3}" if len(first["acl"]) > 3 else ""
+                state, tags = f"📺 {names}{more}", ("campaign",)
+            else:
+                state, tags = "📺 any drops stream", ("campaign",)
+            row = tree.insert("", "end", text=first["name"], values=(state, when(first["ends"])),
+                              open=True, tags=tags)
+            self.campaign_rows[row] = first
+            if not first["drops"]:
+                tree.insert(row, "end", text="   The rewards show up once Droppa has watched a bit",
+                            tags=("off",))
+            for drop in first["drops"]:
+                copies = {a: next((d for d in c["drops"] if d["id"] == drop["id"]), drop)
+                          for a, c in per_account.items()}
+                parts = []
+                for account, d in copies.items():
+                    if d["claimed"]:
+                        text = "✓ claimed"
+                    else:
+                        done = min(d["current"], d["required"])
+                        percent = round(100 * done / d["required"]) if d["required"] else 100
+                        text = f"{done} / {d['required']} min  ({percent}%)"
+                    who = account[len(KICK_PREFIX):] if account.startswith(KICK_PREFIX) else account
+                    parts.append(f"{who} {text}" if many else text)
+                done = all(d["claimed"] for d in copies.values())
+                tree.insert(row, "end", text=f"   {drop['rewards']}", values=("  ·  ".join(parts), when(drop["ends"])),
+                            tags=("done",) if done else ())
+
+
+class KickConnectDialog:
+    """Asks for the Kick session_token cookie (Kick has no TV-style login like Twitch)."""
+
+    STEPS = (
+        "Kick has no code login like Twitch, so Droppa uses your browser's Kick login:\n\n"
+        "1.  Log in at kick.com in Chrome, Edge or Firefox (button below).\n"
+        "2.  Press F12, open Application (Chrome/Edge) or Storage (Firefox).\n"
+        "3.  Cookies  →  https://kick.com  →  find  session_token.\n"
+        "4.  Double-click its Value, copy it (Ctrl+C) and paste it here.\n\n"
+        "That value is a password for your Kick account: Droppa keeps it only in its\n"
+        "accounts\\kick folder on this PC. Never send that folder to anyone.\n"
+        "Logging out on kick.com makes it stop working - then paste a fresh one."
+    )
+
+    def __init__(self, root, on_token):
+        self.on_token = on_token
+        win = self.win = tk.Toplevel(root, background=DEEP, padx=20, pady=16)
+        win.title("Connect Kick account")
+        win.transient(root)
+        win.resizable(False, False)
+        tk.Label(win, text="Connect a Kick account", background=DEEP, foreground=KICK,
+                 font=(FONT, 13, "bold")).pack(anchor="w")
+        tk.Label(win, text=self.STEPS, background=DEEP, foreground=FOAM, justify="left",
+                 font=(FONT, 10)).pack(anchor="w", pady=(8, 10))
+        self.token = tk.StringVar()
+        entry = ttk.Entry(win, textvariable=self.token, width=70, show="•")
+        entry.pack(fill="x")
+        entry.bind("<Return>", lambda e: self._connect())
+        entry.focus_set()
+        row = tk.Frame(win, background=DEEP)
+        row.pack(fill="x", pady=(12, 0))
+        ttk.Button(row, text="Connect", style="Kick.TButton", command=self._connect).pack(side="right")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right", padx=8)
+        ttk.Button(row, text="Open kick.com", command=lambda: webbrowser.open("https://kick.com")).pack(side="left")
+        win.grab_set()
+
+    def _connect(self):
+        token = self.token.get().strip()
+        if token:
+            self.on_token(token)
+            self.win.destroy()
+
+
 class App:
-    def __init__(self, *, settings, board, on_games_changed, on_pause, on_add_account, on_update, version):
+    def __init__(self, *, settings, board, kick_board, on_games_changed, on_pause, on_add_account,
+                 on_add_kick_account, on_update, version):
         self.settings = settings
         self.board = board
+        self.kick_board = kick_board
         self.on_games_changed = on_games_changed
         self.on_pause = on_pause
         self.on_add_account = on_add_account
+        self.on_add_kick_account = on_add_kick_account
         self.on_update = on_update
         self.version = version
         self.release = None        # newer Droppa on GitHub, while one is waiting
         self.events = queue.Queue()
-        self.accounts = {}         # account -> its AccountCard
-        self.board_version = -1
-        self.games = {}            # lower name -> game info for the list
-        self.campaign_rows = {}    # rewards tree row -> campaign (for "double-click to link")
         self.login = None          # (code, url) while a login code is on screen
         self.paused = False
 
         self.root = tk.Tk()
         self.root.title(f"{TITLE}  v{version}")
-        self.root.geometry("1180x780")
-        self.root.minsize(900, 620)
+        self.root.geometry("1180x820")
+        self.root.minsize(900, 640)
         self.root.configure(background=ABYSS)
         try:
             self.root.iconbitmap(default=str(ICON_PATH))
@@ -254,6 +596,8 @@ class App:
         style.map("Accent.TButton", background=[("active", PURPLE_DARK), ("pressed", PURPLE_DARK)])
         style.configure("Gold.TButton", background=GOLD, foreground=ABYSS, bordercolor=GOLD)
         style.map("Gold.TButton", background=[("active", "#ffd76e"), ("pressed", GOLD_DARK)])
+        style.configure("Kick.TButton", background=KICK, foreground=ABYSS, bordercolor=KICK)
+        style.map("Kick.TButton", background=[("active", KICK_DARK), ("pressed", KICK_DARK)])
 
         style.configure("TCheckbutton", background=DEEP, foreground=FOAM, indicatorbackground=SHOAL,
                         indicatorforeground=GOLD, focuscolor=DEEP)
@@ -274,8 +618,16 @@ class App:
         style.map("Vertical.TScrollbar", background=[("active", REEF)])
         style.configure("Gold.Horizontal.TProgressbar", background=GOLD, troughcolor=ABYSS,
                         bordercolor=REEF, lightcolor="#ffd76e", darkcolor=GOLD_DARK, thickness=14)
+        style.configure("Kick.Horizontal.TProgressbar", background=KICK, troughcolor=ABYSS,
+                        bordercolor=REEF, lightcolor="#8dff5e", darkcolor=KICK_DARK, thickness=14)
         style.configure("TPanedwindow", background=ABYSS)
         style.configure("Sash", sashthickness=10, background=ABYSS, gripcount=0)
+
+        style.configure("TNotebook", background=ABYSS, bordercolor=REEF, tabmargins=(16, 8, 16, 0))
+        style.configure("TNotebook.Tab", background=DEEP, foreground=MIST, bordercolor=REEF,
+                        padding=(18, 6), font=(FONT, 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", SHOAL)],
+                  foreground=[("selected", GOLD)], expand=[("selected", (0, 2, 0, 0))])
 
     def _panel(self, parent, title, subtitle=None):
         frame = ttk.Frame(parent, style="Deep.TFrame", padding=(14, 12))
@@ -316,17 +668,6 @@ class App:
         ttk.Button(self.update_frame, text="What's new",
                    command=lambda: self.release and webbrowser.open(self.release["page"])).pack(side="right", padx=8)
 
-        bar = ttk.Frame(root, style="Abyss.TFrame", padding=(16, 10, 16, 0))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="＋  Add Twitch account", style="Accent.TButton",
-                   command=self._add_account).pack(side="right")
-        self.pause_button = ttk.Button(bar, text="‖  Pause", command=self._toggle_pause)
-        self.pause_button.pack(side="right", padx=8)
-        ttk.Button(bar, text="🎁  My drops on Twitch",
-                   command=lambda: webbrowser.open(INVENTORY_URL)).pack(side="right")
-        ttk.Label(bar, text="NOW FARMING", style="Section.TLabel").pack(side="left", anchor="s")
-        self.top_bar = bar
-
         # Login code banner, only shown while a login is waiting.
         self.login_frame = tk.Frame(root, background=GOLD, padx=16, pady=10)
         self.login_text = tk.Label(self.login_frame, background=GOLD, foreground=ABYSS, font=(FONT, 11))
@@ -338,72 +679,32 @@ class App:
         ttk.Button(self.login_frame, text="Open login page", style="Accent.TButton",
                    command=lambda: self.login and webbrowser.open(self.login[1])).pack(side="left", padx=8)
 
-        self.accounts_frame = ttk.Frame(root, style="Abyss.TFrame", padding=(16, 6, 16, 4))
-        self.accounts_frame.pack(fill="x")
-        self.no_accounts = ttk.Label(self.accounts_frame, text="Logging in...", style="Section.TLabel",
-                                     foreground=MIST)
-        self.no_accounts.pack(anchor="w")
-
         self._build_log()
-        panes = ttk.PanedWindow(root, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=16, pady=(8, 0))
 
-        # ----- left: games -----
-        left = self._panel(panes, "🎮  Games with drops",
-                           "Tick the games you want drops for. Changes apply right away.")
-        panes.add(left, weight=2)
-        self.all_games = tk.BooleanVar(value=bool(self.settings["all_games"]))
-        ttk.Checkbutton(left, text="Farm every game that has drops", variable=self.all_games,
-                        command=self._toggle_all).pack(anchor="w", pady=(0, 6))
-        self.search = tk.StringVar()
-        search = ttk.Entry(left, textvariable=self.search)
-        search.pack(fill="x", pady=(0, 2))
-        self._placeholder(search, self.search, "🔍  Search games")
+        # Pause covers both tabs; it sits on the tab row's right.
+        tabs_box = ttk.Frame(root, style="Abyss.TFrame")
+        tabs_box.pack(fill="both", expand=True)
+        self.pause_button = ttk.Button(tabs_box, text="‖  Pause", command=self._toggle_pause)
+        self.pause_button.place(relx=1.0, x=-16, y=6, anchor="ne")
+        self.notebook = ttk.Notebook(tabs_box)
+        self.notebook.pack(fill="both", expand=True)
 
-        self.games_tree = self._tree(left, columns=("pick", "game", "info"), show="headings",
-                                     selectmode="browse")
-        self.games_tree.heading("pick", text="")
-        self.games_tree.heading("game", text="GAME", anchor="w")
-        self.games_tree.heading("info", text="DROPS", anchor="w")
-        self.games_tree.column("pick", width=36, stretch=False, anchor="center")
-        self.games_tree.column("game", width=200)
-        self.games_tree.column("info", width=180)
-        self.games_tree.tag_configure("picked", foreground=GOLD)
-        self.games_tree.tag_configure("off", foreground=MIST)
-        self.games_tree.tag_configure("warn", foreground=RED)
-        self.games_tree.bind("<Button-1>", self._games_click)
-        self.games_tree.bind("<space>", lambda e: self._toggle_game(self.games_tree.focus()))
-        self.games_tree.bind("<<TreeviewSelect>>", lambda e: self._draw_rewards())
-        self.search.trace_add("write", lambda *_: self._draw_games())
+        self.twitch = DropsTab(self, self.notebook, board=self.board, prefix="", accent=GOLD,
+                               campaigns_url=CAMPAIGNS_URL, platform="Twitch")
+        ttk.Button(self.twitch.bar, text="＋  Add Twitch account", style="Accent.TButton",
+                   command=self._add_account).pack(side="right")
+        ttk.Button(self.twitch.bar, text="🎁  My drops on Twitch",
+                   command=lambda: webbrowser.open(INVENTORY_URL)).pack(side="right", padx=8)
+        self.notebook.add(self.twitch.frame, text="  Twitch  ")
 
-        self.catalog_note = ttk.Label(left, style="Hint.TLabel", wraplength=380, justify="left")
-        self.catalog_note.pack(anchor="w")
-        add_row = ttk.Frame(left, style="Deep.TFrame")
-        add_row.pack(fill="x", pady=(4, 0))
-        self.new_game = tk.StringVar()
-        entry = ttk.Entry(add_row, textvariable=self.new_game)
-        entry.pack(side="left", fill="x", expand=True)
-        entry.bind("<Return>", lambda e: self._add_game())
-        self._placeholder(entry, self.new_game, "Game not listed? Type its Twitch name")
-        ttk.Button(add_row, text="Add", style="Gold.TButton", command=self._add_game).pack(side="left", padx=(6, 0))
-
-        # ----- right: rewards of the selected game -----
-        right = self._panel(panes, "🏆  Rewards", "Click a game to see its rewards.")
-        panes.add(right, weight=3)
-        self.rewards_title = right.winfo_children()[0]
-        self.rewards_hint = right.hint
-        self.rewards_tree = self._tree(right, columns=("progress", "ends"), show="tree headings")
-        self.rewards_tree.heading("#0", text="CAMPAIGN / REWARD", anchor="w")
-        self.rewards_tree.heading("progress", text="PROGRESS", anchor="w")
-        self.rewards_tree.heading("ends", text="ENDS", anchor="w")
-        self.rewards_tree.column("#0", width=320)
-        self.rewards_tree.column("progress", width=200)
-        self.rewards_tree.column("ends", width=120, stretch=False)
-        self.rewards_tree.tag_configure("campaign", foreground=GOLD, font=(FONT, 10, "bold"))
-        self.rewards_tree.tag_configure("warn", foreground=RED, font=(FONT, 10, "bold"))
-        self.rewards_tree.tag_configure("done", foreground=GREEN)
-        self.rewards_tree.tag_configure("off", foreground=MIST)
-        self.rewards_tree.bind("<Double-1>", self._open_campaign)
+        self.kick = DropsTab(self, self.notebook, board=self.kick_board, prefix="kick_", accent=KICK,
+                             campaigns_url=KICK_DROPS_URL, platform="Kick")
+        ttk.Button(self.kick.bar, text="＋  Connect Kick account", style="Kick.TButton",
+                   command=self._add_kick_account).pack(side="right")
+        ttk.Button(self.kick.bar, text="🎁  My drops on Kick",
+                   command=lambda: webbrowser.open(KICK_INVENTORY_URL)).pack(side="right", padx=8)
+        self.notebook.add(self.kick.frame, text="  Kick  ")
+        self.pause_button.lift()
 
     def _build_log(self):
         log_frame = ttk.Frame(self.root, style="Abyss.TFrame", padding=(16, 10, 16, 14))
@@ -422,6 +723,7 @@ class App:
         self.log_text.tag_configure("claimed", foreground=GREEN, font=(MONO, 9, "bold"))
         self.log_text.tag_configure("alert", foreground=RED)
         self.log_text.tag_configure("watching", foreground=GOLD)
+        self.log_text.tag_configure("kick", foreground=KICK)
 
     def _placeholder(self, entry, var, text):
         """Grey hint text inside an empty entry box."""
@@ -454,28 +756,21 @@ class App:
                 getattr(self, "_on_" + event[0])(*event[1:])
         except queue.Empty:
             pass
-        if self.board.version != self.board_version:
-            self.board_version = self.board.version
-            self._collect_games()
-            self._draw_games()
-            self._draw_rewards()
+        self.twitch.refresh_if_changed()
+        self.kick.refresh_if_changed()
         self.root.after(250, self._pump)
 
+    def _tab_for(self, account):
+        return self.kick if account.startswith(KICK_PREFIX) else self.twitch
+
     def _on_add(self, account):
-        if account in self.accounts:
-            return
-        self.no_accounts.pack_forget()
-        card = AccountCard(self.accounts_frame, account)
-        card.pack(fill="x", pady=3)
-        self.accounts[account] = card
+        self._tab_for(account).card(account)
 
     def _on_status(self, account, text):
-        self._on_add(account)
-        self.accounts[account].show_status(text)
+        self._tab_for(account).card(account).show_status(text)
 
     def _on_progress(self, account, channel, game, rewards, minutes, required, eta):
-        self._on_add(account)
-        self.accounts[account].show_progress(channel, game, rewards, minutes, required, eta)
+        self._tab_for(account).card(account).show_progress(channel, game, rewards, minutes, required, eta)
 
     def _on_print(self, line):
         self.log_text.configure(state="normal")
@@ -487,10 +782,10 @@ class App:
         if "CLAIMED:" in line:
             tag = ("claimed",)
             self.header.add_claim()
-        elif line.startswith("!!") or "Crashed" in line or "isn't linked" in line:
+        elif "!!" in line or "Crashed" in line or "isn't linked" in line:
             tag = ("alert",)
         elif "Now watching" in line:
-            tag = ("watching",)
+            tag = ("kick",) if line.startswith("[Kick") else ("watching",)
         self.log_text.insert("end", line + "\n", tag)
         lines = int(self.log_text.index("end-1c").split(".")[0])
         if lines > MAX_LOG_LINES:
@@ -504,6 +799,7 @@ class App:
         self.login_text.configure(text=f"🔑  Log in to Twitch{who}: on the page that opened, enter")
         self.code_label.configure(text=code)
         self.login_frame.pack(fill="x", after=self.header)
+        self.notebook.select(self.twitch.frame)
         self.root.deiconify()
         self.root.lift()
 
@@ -539,168 +835,8 @@ class App:
         self.print("Adding an account - a Twitch login page will open.")
         self.on_add_account()
 
-    def _toggle_all(self):
-        self.settings.update(all_games=self.all_games.get())
-        self.on_games_changed()
-        self._draw_games()
-
-    def _picked(self):
-        return {g.lower() for g in self.settings["games"]}
-
-    def _toggle_game(self, key):
-        if not key or key not in self.games or self.all_games.get():
-            return
-        name = self.games[key]["name"]
-        games = [g for g in self.settings["games"] if g.lower() != key]
-        if key not in self._picked():
-            games.append(name)
-        self.settings.update(games=sorted(games, key=str.lower))
-        self.on_games_changed()
-        self._collect_games()
-        self._draw_games()
-
-    def _games_click(self, event):
-        row = self.games_tree.identify_row(event.y)
-        if row and self.games_tree.identify_column(event.x) == "#1":
-            self._toggle_game(row)
-
-    def _add_game(self):
-        name = self.new_game.get().strip()
-        if not name or name.startswith("Game not listed?"):
-            return
-        if name.lower() not in self._picked():
-            self.settings.update(games=sorted([*self.settings["games"], name], key=str.lower))
-            self.on_games_changed()
-            self.print(f"Added {name}. Use the exact name of its Twitch category.")
-        self.new_game.set("")
-        self._collect_games()
-        self._draw_games()
-
-    def _open_campaign(self, event):
-        campaign = self.campaign_rows.get(self.rewards_tree.identify_row(event.y))
-        if campaign:
-            webbrowser.open(campaign["link_url"] or CAMPAIGNS_URL)
-
-    # ---------- drawing ----------
-
-    def _collect_games(self):
-        """Groups every account's campaigns by game."""
-        by_account, complete = self.board.snapshot()
-        games = {}
-        for account, campaigns in by_account.items():
-            for c in campaigns:
-                game = games.setdefault(c["game"].lower(), {"name": c["game"], "campaigns": {}})
-                game["campaigns"].setdefault(c["id"], {})[account] = c
-        for name in self.settings["games"]:
-            games.setdefault(name.lower(), {"name": name, "campaigns": {}})
-        self.games = games
-        if not by_account:
-            note = "Loading the games with drops from Twitch..."
-        elif complete:
-            note = ""
-        else:
-            note = ("Twitch is hiding its full drops list right now, so only games you picked are "
-                    "shown. Add others by name below - Droppa checks again every hour.")
-        self.catalog_note.configure(text=note)
-
-    def _game_info(self, game):
-        """(text, tag) describing a game's drops."""
-        now = utcnow()
-        copies = [c for per_account in game["campaigns"].values() for c in per_account.values()]
-        if not copies:
-            return "no drops right now", "off"
-        active = [c for c in copies if c["starts"] <= now < c["ends"]]
-        if not active:
-            return f"⏳ starts {day(min(c['starts'] for c in copies))}", "off"
-        if any(not c["linked"] for c in active):
-            return "⚠ account not linked", "warn"
-        drops = [d for c in active for d in c["drops"]]
-        if drops and all(d["claimed"] for d in drops):
-            return "✓ all claimed", "off"
-        count = len({c["id"] for c in active})
-        return f"{count} campaign{'s' if count > 1 else ''} · ends {day(min(c['ends'] for c in active))}", None
-
-    def _draw_games(self):
-        tree = self.games_tree
-        selected = tree.selection()
-        top = tree.yview()[0]
-        tree.delete(*tree.get_children())
-        everything = self.all_games.get()
-        picked = self._picked()
-        search = self.search.get().strip().lower()
-        if search.startswith("🔍"):
-            search = ""
-        shown = 0
-        for key in sorted(self.games):
-            game = self.games[key]
-            if search and search not in key:
-                continue
-            on = everything or key in picked
-            info, info_tag = self._game_info(game)
-            tags = ["odd"] if shown % 2 else []
-            tags.append("picked" if on else info_tag or "")
-            tree.insert("", "end", iid=key, tags=tags,
-                        values=(CHECKED if on else UNCHECKED, game["name"], info))
-            shown += 1
-        if not self.games:
-            tree.insert("", "end", iid="__loading", values=("", "Loading...", ""), tags=("off",))
-        keep = [iid for iid in selected if tree.exists(iid)]
-        if keep:
-            tree.selection_set(keep)
-        tree.yview_moveto(top)
-
-    def _draw_rewards(self):
-        tree = self.rewards_tree
-        tree.delete(*tree.get_children())
-        self.campaign_rows = {}
-        selected = self.games_tree.selection()
-        game = self.games.get(selected[0]) if selected else None
-        if not game:
-            self.rewards_title.configure(text="🏆  Rewards")
-            self.rewards_hint.configure(text="Click a game to see its rewards.")
-            return
-        self.rewards_title.configure(text=f"🏆  {game['name']}")
-        if not game["campaigns"]:
-            self.rewards_hint.configure(text="No drops for this game right now. Droppa starts by itself "
-                                             "when they show up.")
-            return
-        self.rewards_hint.configure(text="Double-click a campaign to open its page "
-                                         "(that's also where you link your game account).")
-        now = utcnow()
-        many = len(self.accounts) > 1
-        campaigns = sorted(game["campaigns"].values(), key=lambda per: min(c["ends"] for c in per.values()))
-        for per_account in campaigns:
-            first = next(iter(per_account.values()))
-            unlinked = [a for a, c in per_account.items() if not c["linked"]]
-            if first["starts"] > now:
-                state, tags = f"⏳ starts {when(first['starts'])}", ("off",)
-            elif unlinked:
-                state = "⚠ link your account" + (f" ({', '.join(unlinked)})" if many else "")
-                tags = ("warn",)
-            elif first["acl"]:
-                names = ", ".join(ch["name"] for ch in first["acl"][:3])
-                more = f" +{len(first['acl']) - 3}" if len(first["acl"]) > 3 else ""
-                state, tags = f"📺 {names}{more}", ("campaign",)
-            else:
-                state, tags = "📺 any drops stream", ("campaign",)
-            row = tree.insert("", "end", text=first["name"], values=(state, when(first["ends"])),
-                              open=True, tags=tags)
-            self.campaign_rows[row] = first
-            if not first["drops"]:
-                tree.insert(row, "end", text="   Twitch shows the rewards once Droppa has watched a bit",
-                            tags=("off",))
-            for drop in first["drops"]:
-                copies = {a: next((d for d in c["drops"] if d["id"] == drop["id"]), drop)
-                          for a, c in per_account.items()}
-                parts = []
-                for account, d in copies.items():
-                    if d["claimed"]:
-                        text = "✓ claimed"
-                    else:
-                        done = min(d["current"], d["required"])
-                        percent = round(100 * done / d["required"]) if d["required"] else 100
-                        text = f"{done} / {d['required']} min  ({percent}%)"
-                    parts.append(f"{account} {text}" if many else text)
-                done = all(d["claimed"] for d in copies.values())
-                tree.insert(row, "end", text=f"   {drop['rewards']}", values=("  ·  ".join(parts), when(drop["ends"])),
-                            tags=("done",) if done else ())
+    def _add_kick_account(self):
+        def got_token(token):
+            self.print("Checking the Kick login...")
+            self.on_add_kick_account(token)
+        KickConnectDialog(self.root, got_token)
