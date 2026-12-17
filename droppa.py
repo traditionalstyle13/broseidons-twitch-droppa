@@ -6,6 +6,7 @@
     --sync                            apply Twitch changes published by TwitchDropsMiner now
     --check                           just check whether Droppa is up to date
     --diagnose                        show what Twitch's drops list returns (for troubleshooting)
+    --kick-diagnose                   show what Kick's drops progress returns (for troubleshooting)
 """
 import json
 import os
@@ -19,6 +20,7 @@ import webbrowser
 from datetime import datetime, timedelta
 
 import facepunch
+import kick as kk
 import updater
 import watchdog as wd
 from notify import notify
@@ -35,10 +37,13 @@ DEFAULT_SETTINGS = {
         "games: which games to farm (as named on Twitch). all_games: farm every game that has drops. "
         "extra_streamers: Twitch names of streamers with their own drops, only needed when Twitch "
         "hides its campaign list. auto_apply_twitch_fixes: let Droppa update itself when Twitch "
-        "changes request IDs. auto_update: install new Droppa versions from GitHub by itself."
+        "changes request IDs. auto_update: install new Droppa versions from GitHub by itself. "
+        "kick_games / kick_all_games: the same as games / all_games, for Kick."
     ),
     "games": [],
     "all_games": False,
+    "kick_games": [],
+    "kick_all_games": False,
     "extra_streamers": [],
     "check_for_updates_every_hours": 12,
     "auto_apply_twitch_fixes": True,
@@ -259,15 +264,17 @@ class Settings:
             except OSError as e:
                 log(f"Couldn't save settings.json ({e}).")
 
-    def wanted(self, game):
+    def wanted(self, game, prefix=""):
+        """prefix "kick_" asks about the games picked on the Kick tab."""
         with self.lock:
-            return self.data["all_games"] or game.lower() in {g.lower() for g in self.data["games"]}
+            return (self.data[prefix + "all_games"]
+                    or game.lower() in {g.lower() for g in self.data[prefix + "games"]})
 
-    def describe(self):
+    def describe(self, prefix=""):
         with self.lock:
-            if self.data["all_games"]:
+            if self.data[prefix + "all_games"]:
                 return "every game with drops"
-            return ", ".join(self.data["games"]) or "nothing yet - pick some games"
+            return ", ".join(self.data[prefix + "games"]) or "nothing yet - pick some games"
 
 
 def slugify(name):
@@ -301,6 +308,7 @@ class Board:
 
 
 BOARD = Board()
+KICK_BOARD = Board()
 PAUSED = threading.Event()
 
 
@@ -345,7 +353,7 @@ RUNNING = []                    # every account's Droppa
 
 def wake_all():
     """Games were picked or Droppa was paused/resumed: every account re-checks now."""
-    for droppa in list(RUNNING):
+    for droppa in list(RUNNING) + list(KICK_RUNNING):
         droppa.next_refresh = droppa.next_pick = 0
         droppa.wake.set()
 
@@ -775,6 +783,338 @@ class Droppa:
                 self.next_refresh = self.next_pick = 0
 
 
+# ---------- Kick: the same idea, separate accounts, games picked on the Kick tab ----------
+
+KICK_RUNNING = []                 # every Kick account's farmer
+KICK_PREFIX = "kick/"             # how Kick accounts are told apart from Twitch ones in the window
+KICK_NO_PROGRESS_WARN = 20        # minutes watching without progress before suggesting to connect
+KICK_CHANNEL_LOOKUPS = 25         # streamers checked per streamer-specific Kick campaign
+
+
+class KickDroppa:
+    """Farms Kick drops for one Kick account."""
+
+    def __init__(self, settings, auth_path):
+        self.settings = settings
+        self.auth_path = auth_path
+        self.kick = kk.Kick(auth_path)
+        self.name = auth_path.stem
+        self.account = KICK_PREFIX + self.name
+        self.socket = kk.ViewerSocket(self.kick)
+        self.campaigns = []
+        self.stream = None
+        self.campaign_id = None
+        self.kind = None
+        self.next_refresh = 0.0
+        self.next_pick = 0.0
+        self.idle_logged = False
+        self.last_summary = None
+        self.stuck_minutes = 0       # minutes watched without Kick counting any
+        self.stuck_warned = set()
+        self.wake = threading.Event()
+        UI.add(self.account)
+
+    def log(self, message, console=True):
+        log(f"[Kick {self.name}] {message}", console)
+
+    def notify(self, title, body):
+        notify(title, f"[Kick {self.name}] {body}")
+
+    def set_status(self, text):
+        UI.status(self.account, text)
+
+    def set_progress(self, game, rewards, minutes, required):
+        UI.progress(self.account, self.stream["name"], game, rewards, minutes, required,
+                    eta_text(minutes, required))
+
+    def wanted(self, game):
+        return self.settings.wanted(game, "kick_")
+
+    def nap(self, seconds):
+        woke = self.wake.wait(seconds)
+        self.wake.clear()
+        return woke
+
+    def stop_watching(self):
+        self.stream = self.campaign_id = self.kind = None
+        self.socket.stop()
+        self.stuck_minutes = 0
+        self.set_status(None)
+
+    # ----- campaigns -----
+
+    def refresh(self):
+        campaigns = self.kick.campaigns()
+        KICK_BOARD.publish(self.account, campaigns, complete=True)
+        self.campaigns = [c for c in campaigns if self.wanted(c["game"])]
+        now = utcnow()
+        farmable = [c for c in self.campaigns if campaign_earnable(c, now)]
+        summary = "; ".join(
+            f"{c['name']} ({'streamer: ' + ', '.join(ch['name'] for ch in c['acl'][:5]) if c['acl'] else 'general'})"
+            for c in farmable
+        )
+        if farmable and summary != self.last_summary:
+            self.idle_logged = False
+            self.log(f"{len(farmable)} campaign(s) to farm: {summary}")
+        self.last_summary = summary
+        self.claim_ready()
+
+    def claim_ready(self):
+        now = utcnow()
+        for c in self.campaigns:
+            for d in c["drops"]:
+                if d["claimed"] or d["required"] <= 0 or d["current"] < d["required"]:
+                    continue
+                if now > c["ends"] + timedelta(hours=24):
+                    continue
+                if self.kick.claim(c["id"], d["id"]):
+                    d["claimed"] = True
+                    KICK_BOARD.touch()
+                    self.log(f"CLAIMED: {d['rewards']} ({c['game']})")
+                    self.notify("Kick drop claimed!", f"{d['rewards']} ({c['game']})")
+                else:
+                    self.log(f"{d['rewards']} is done but Kick didn't hand it out yet; retrying soon. "
+                             f"You can also claim it at {kk.INVENTORY_URL}")
+                    self.next_refresh = min(self.next_refresh, time.time() + 120)
+
+    # ----- choosing a channel -----
+
+    def best_option(self):
+        """(stream, campaign, kind): streamer-specific campaigns first, then general ones."""
+        now = utcnow()
+        earnable = sorted((c for c in self.campaigns if campaign_earnable(c, now)),
+                          key=lambda c: minutes_left(c, now))
+        for c in earnable:
+            for ch in c["acl"][:KICK_CHANNEL_LOOKUPS]:
+                live = self.kick.live_stream(ch["login"])
+                if live and live["game_id"] == c["game_id"]:
+                    return live, c, "skin"
+        for c in earnable:
+            if c["acl"]:
+                continue
+            for s in self.kick.category_streams(c["game_id"])[:5]:
+                live = self.kick.live_stream(s["login"])  # the stream ID the watch signal needs
+                if live and live["game_id"] == c["game_id"]:
+                    return live, c, "general"
+        return None
+
+    def current_still_good(self):
+        if self.stream is None:
+            return False
+        campaign = next((c for c in self.campaigns if c["id"] == self.campaign_id), None)
+        if campaign is None or not campaign_earnable(campaign, utcnow()):
+            return False
+        live = self.kick.live_stream(self.stream["login"])
+        if live is None or live["game_id"] != campaign["game_id"]:
+            return False
+        self.stream = live
+        self.socket.watch(live)
+        return True
+
+    def pick(self):
+        keep = self.current_still_good()
+        if keep and self.kind == "skin":
+            return
+        best = self.best_option()
+        if keep and (best is None or best[2] == "general"):
+            return
+        if best is None:
+            if self.stream:
+                self.log("Nothing left to farm on any live Kick channel right now.")
+            self.stop_watching()
+            return
+        stream, campaign, kind = best
+        if self.stream and stream["login"] == self.stream["login"] and campaign["id"] == self.campaign_id:
+            return
+        self.stream, self.campaign_id, self.kind = stream, campaign["id"], kind
+        self.stuck_minutes = 0
+        self.socket.watch(stream)
+        drop = next_drop(campaign, utcnow())
+        what = f"{drop['rewards']} ({drop['current']}/{drop['required']} min)" if drop else campaign["name"]
+        label = "streamer drop" if kind == "skin" else "general drop"
+        self.log(f"Now watching {stream['name']} for {what} [{campaign['game']} · {label}]")
+        if drop:
+            self.set_progress(campaign["game"], drop["rewards"], drop["current"], drop["required"])
+        else:
+            self.set_status(f"{stream['name']} · starting...")
+
+    # ----- progress -----
+
+    def check_progress(self):
+        before = {d["id"]: d["current"] for c in self.campaigns for d in c["drops"]}
+        progress = self.kick.progress()
+        fresh = {c["id"]: c for c in kk.build_campaigns(kk.campaigns_raw(), progress)}
+        moved = False
+        for c in self.campaigns:
+            new = fresh.get(c["id"])
+            if new:
+                c["drops"] = new["drops"]
+                moved = moved or any(d["current"] > before.get(d["id"], 0) for d in c["drops"])
+        KICK_BOARD.touch()
+        campaign = next((c for c in self.campaigns if c["id"] == self.campaign_id), None)
+        if campaign is None:
+            return
+        drop = next_drop(campaign, utcnow())
+        if drop:
+            self.set_progress(campaign["game"], drop["rewards"], drop["current"], drop["required"])
+            self.log(f"  {self.stream['name']}: {drop['rewards']} {drop['current']}/{drop['required']} min",
+                     console=False)
+        if any(d["current"] >= d["required"] and not d["claimed"] for d in campaign["drops"]):
+            self.claim_ready()
+            self.next_pick = 0
+        self.stuck_minutes = 0 if moved else self.stuck_minutes + 1
+        if self.stuck_minutes >= KICK_NO_PROGRESS_WARN and campaign["id"] not in self.stuck_warned:
+            self.stuck_warned.add(campaign["id"])
+            self.log(f"!! No Kick progress on '{campaign['name']}' after {KICK_NO_PROGRESS_WARN} min. "
+                     f"Is your game account connected? {campaign['link_url']}")
+            self.notify("Kick drops not counting", f"Connect your game account for '{campaign['name']}'.")
+
+    def watch_a_minute(self):
+        alive = False
+        for _ in range(4):
+            alive = self.socket.keep_alive() or alive
+            if self.nap(15):
+                return
+        if not alive:
+            self.log(f"Couldn't hold the connection to {self.stream['name']}; trying another channel.")
+            self.next_pick = 0
+        self.check_progress()
+
+    # ----- main loop -----
+
+    def cycle(self):
+        if PAUSED.is_set():
+            if self.stream:
+                self.log("Paused.")
+                self.stop_watching()
+            self.set_status("Paused")
+            self.nap(IDLE_SLEEP)
+            return
+        now = time.time()
+        if now >= self.next_refresh:
+            self.next_refresh = now + REFRESH_EVERY
+            self.refresh()
+        if self.stream is None or now >= self.next_pick:
+            self.next_pick = now + REPICK_EVERY
+            self.pick()
+        if self.stream is None:
+            if not self.idle_logged:
+                self.log(f"No Kick drops to farm right now for {self.settings.describe('kick_')}. "
+                         f"Checking every {IDLE_SLEEP // 60} minutes.")
+                self.idle_logged = True
+            self.set_status("Nothing to farm right now - waiting for drops")
+            self.nap(IDLE_SLEEP)
+            self.next_refresh = 0
+            return
+        self.watch_a_minute()
+
+    def run_safely(self):
+        """Never stops: problems are logged and retried, a crash only pauses this account."""
+        warned_login = False
+        while True:
+            try:
+                self.cycle()
+                warned_login = False
+            except kk.KickAuthError:
+                self.stop_watching()
+                if not warned_login:
+                    warned_login = True
+                    self.log("!! Kick doesn't accept this account's login any more. Click 'Connect Kick "
+                             "account' on the Kick tab and paste a fresh session_token.")
+                    self.notify("Kick login expired", "Connect your Kick account again on the Kick tab.")
+                self.set_status("⚠ Login expired - connect this Kick account again")
+                time.sleep(60)
+                self.kick = kk.Kick(self.auth_path)  # picks up a re-connected token
+                self.socket = kk.ViewerSocket(self.kick)
+                self.next_refresh = self.next_pick = 0
+            except (kk.KickError, NetworkError) as e:
+                self.log(f"Kick problem: {e}. Retrying in a minute.")
+                time.sleep(60)
+            except Exception as e:
+                self.log(f"Crashed: {e!r}. Restarting this Kick account in 5 minutes.")
+                self.stop_watching()
+                time.sleep(5 * 60)
+                self.next_refresh = self.next_pick = 0
+
+
+def kick_farm(settings):
+    """Runs one KickDroppa per connected Kick account, picking up new ones while running."""
+    started = set()
+    while True:
+        new = [path for path in kk.kick_account_files() if path not in started]
+        if new:
+            started.update(new)
+            droppas = [KickDroppa(settings, path) for path in new]
+            KICK_RUNNING.extend(droppas)
+            log(f"Farming Kick on {len(KICK_RUNNING)} account(s): {', '.join(d.name for d in KICK_RUNNING)}")
+            for droppa in droppas:
+                threading.Thread(target=droppa.run_safely, daemon=True, name=droppa.account).start()
+        time.sleep(NEW_ACCOUNT_SCAN)
+
+
+def add_kick_account(token):
+    """Checks a pasted Kick session token and saves it as accounts/kick/<username>.json."""
+    token = kk.clean_token(token)
+    if len(token) < 20:
+        log("!! That doesn't look like a Kick session_token - copy the whole Value of the cookie.")
+        return
+    kk.KICK_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    temp = kk.KICK_ACCOUNTS_DIR / "new-account.tmp"
+    k = kk.Kick(temp)
+    k.auth = {"token": token}
+    try:
+        name = k.whoami()
+    except kk.KickAuthError:
+        log("!! Kick didn't accept that token. Make sure you're logged in on kick.com and copy the "
+            "session_token cookie again.")
+        return
+    except (kk.KickError, NetworkError) as e:
+        log(f"Couldn't check the Kick login ({e}). Try again in a minute.")
+        return
+    if not name:
+        name = f"kick{len(kk.kick_account_files()) + 1}"
+    k.auth["username"] = name
+    target = kk.kick_account_path(name)
+    existed = target.exists()
+    k.auth_path = target
+    k.save()
+    if existed:
+        log(f"Kick account {name} reconnected.")
+    else:
+        log(f"Connected Kick account {name}. It starts farming within a minute. Connect your game "
+            f"accounts on each campaign's page ({kk.DROPS_URL}).")
+
+
+def add_kick_account_safely(token):
+    try:
+        add_kick_account(token)
+    except Exception as e:
+        log(f"Couldn't connect the Kick account ({e!r}). Try again.")
+
+
+def kick_diagnose():
+    """Shows what Kick returns for the first Kick account (no login details)."""
+    files = kk.kick_account_files()
+    print(f"Kick campaigns in the public list: {len(kk.campaigns_raw())}")
+    if not files:
+        print("No Kick account connected yet - connect one on the Kick tab first.")
+        return
+    k = kk.Kick(files[0])
+    print(f"Account: {k.login}")
+    try:
+        print("whoami:", k.whoami())
+        k.progress()
+        print("Progress answer:", json.dumps(k.progress_raw, indent=1)[:3000])
+    except kk.KickError as e:
+        print("Problem:", e)
+    now = utcnow()
+    for c in k.campaigns():
+        if c["starts"] <= now < c["ends"]:
+            drops = ", ".join(f"{d['rewards']} {d['current']}/{d['required']}" + (" ✓" if d["claimed"] else "")
+                              for d in c["drops"])
+            print(f"  {c['game']} - {c['name']}: {drops}")
+
+
 # ---------- commands ----------
 
 def sync():
@@ -979,6 +1319,9 @@ def run_console(settings):
     CONSOLE.start()
     log(f"Droppa v{updater.VERSION}. Farming drops for: {settings.describe()}   (change this in settings.json)")
     threading.Thread(target=update_loop, args=(settings,), daemon=True, name="updates").start()
+    if kk.kick_account_files():
+        log(f"Kick drops for: {settings.describe('kick_')}   (kick_games in settings.json)")
+        threading.Thread(target=kick_farm, args=(settings,), daemon=True, name="kick-farm").start()
     log('To farm on more accounts at once, run "python droppa.py --add-account".')
     try:
         farm(settings)
@@ -1001,9 +1344,12 @@ def run_window(settings):
     app = gui.App(
         settings=settings,
         board=BOARD,
+        kick_board=KICK_BOARD,
         on_games_changed=wake_all,
         on_pause=set_paused,
         on_add_account=lambda: threading.Thread(target=add_account_safely, daemon=True).start(),
+        on_add_kick_account=lambda token: threading.Thread(
+            target=add_kick_account_safely, args=(token,), daemon=True).start(),
         on_update=lambda release: threading.Thread(target=install_update, args=(release,), daemon=True).start(),
         version=updater.VERSION,
     )
@@ -1012,6 +1358,7 @@ def run_window(settings):
         log(f"Updated to Droppa v{updater.VERSION}.")
     log(f"Droppa v{updater.VERSION}. Farming drops for: {settings.describe()}")
     threading.Thread(target=farm, args=(settings,), daemon=True, name="farm").start()
+    threading.Thread(target=kick_farm, args=(settings,), daemon=True, name="kick-farm").start()
     threading.Thread(target=update_loop, args=(settings,), daemon=True, name="updates").start()
     app.run()
 
@@ -1023,6 +1370,8 @@ def main():
         return check()
     if "--diagnose" in sys.argv:
         return diagnose()
+    if "--kick-diagnose" in sys.argv:
+        return kick_diagnose()
     load_ops()  # refresh ops.json once, before the accounts start reading it
     move_old_login()
     if "--add-account" in sys.argv:
