@@ -4,8 +4,14 @@ rem within a few hours and installs it by itself (or right away via "Update now"
 rem First bump VERSION in updater.py, e.g. 2.0.0 -> 2.0.1.
 cd /d "%~dp0"
 set "REPO=traditionalstyle13/broseidons-twitch-droppa"
-set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
-if not exist "%PY%" set "PY=python"
+rem Find Python (any of the usual install places), else fall back to "python" on PATH.
+set "PY="
+for %%p in ("%LOCALAPPDATA%\Python\bin\python.exe" "%LOCALAPPDATA%\Programs\Python\Python314\python.exe" "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" "%LOCALAPPDATA%\Programs\Python\Python312\python.exe") do (
+    if not defined PY if exist %%p set "PY=%%~p"
+)
+if not defined PY (
+    where py >nul 2>&1 && (set "PY=py") || set "PY=python"
+)
 
 for /f "usebackq delims=" %%v in (`"%PY%" -c "import updater; print(updater.VERSION)"`) do set "VER=%%v"
 if not defined VER goto :fail

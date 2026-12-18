@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.0.0"  # bump this before publish.bat
+VERSION = "2.1.0"  # bump this before publish.bat
 REPO = "traditionalstyle13/broseidons-twitch-droppa"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
